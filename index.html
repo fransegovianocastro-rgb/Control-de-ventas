@@ -1,0 +1,1826 @@
+<!DOCTYPE html>
+<html lang="es" class="dark"><head>
+<script data-gemini-client-app-runtime="true" data-bard-client-injected="true">(function() {
+  // Rate limit: cap messages per 1000ms window to avoid freezing parent window on infinite log loops
+  var MAX_MESSAGES_PER_SEC = 100;
+  var windowStart = Date.now();
+  var sentCount = 0;
+  function postToParent(msg) {
+    var now = Date.now();
+    if (now - windowStart >= 1000) {
+      windowStart = now;
+      sentCount = 0;
+    }
+    if (sentCount >= MAX_MESSAGES_PER_SEC) {
+      return;
+    }
+    sentCount++;
+    window.parent.postMessage(msg, '*');
+  }
+
+  // 1. Console & Error Interception
+  var originalConsoleLog = console.log;
+  var originalConsoleWarn = console.warn;
+  var originalConsoleError = console.error;
+
+  function stringifyArg(arg) {
+    if (arg instanceof Error) {
+      return arg.message || String(arg);
+    }
+    if (typeof arg === 'object' && arg !== null) {
+      try {
+        return JSON.stringify(arg);
+      } catch (e) {
+        return '[Circular Object]';
+      }
+    }
+    return String(arg);
+  }
+
+  function stringifyArgs(args) {
+    var parts = [];
+    for (var i = 0; i < args.length; i++) {
+      parts.push(stringifyArg(args[i]));
+    }
+    return parts.join(' ');
+  }
+
+  function getErrorDetails(err) {
+    if (err instanceof Error) {
+      return {
+        message: err.message || String(err),
+        name: err.name || 'Error',
+        stack: err.stack || null
+      };
+    }
+    try {
+      return {
+        message: typeof err === 'string' ? err : JSON.stringify(err),
+        name: 'UnknownErrorType',
+        stack: null
+      };
+    } catch (e) {
+      return {
+        message: String(err),
+        name: 'UnknownErrorType',
+        stack: null
+      };
+    }
+  }
+
+  console.log = function() {
+    var args = Array.prototype.slice.call(arguments);
+    var message = stringifyArgs(args);
+    postToParent({
+      type: 'log',
+      level: 'log',
+      message: message,
+      timestamp: Date.now()
+    });
+    if (originalConsoleLog) {
+      originalConsoleLog.apply(console, args);
+    }
+  };
+
+  console.warn = function() {
+    var args = Array.prototype.slice.call(arguments);
+    var message = stringifyArgs(args);
+    postToParent({
+      type: 'log',
+      level: 'warn',
+      message: message,
+      timestamp: Date.now()
+    });
+    if (originalConsoleWarn) {
+      originalConsoleWarn.apply(console, args);
+    }
+  };
+
+  console.error = function() {
+    var args = Array.prototype.slice.call(arguments);
+    var errArg = null;
+    for (var i = 0; i < args.length; i++) {
+      if (args[i] instanceof Error || (args[i] && typeof args[i] === 'object' && 'stack' in args[i])) {
+        errArg = args[i];
+        break;
+      }
+    }
+    var first = args[0];
+    var details = getErrorDetails(errArg || first);
+    var name = first instanceof Error ? getErrorDetails(first).name : 'ConsoleLoggedError';
+    var message = args.length > 1 ? stringifyArgs(args) : details.message;
+    postToParent({
+      type: 'error',
+      source: 'CONSOLE_ERROR',
+      message: message,
+      name: name,
+      stack: details.stack,
+      timestamp: Date.now()
+    });
+    if (originalConsoleError) {
+      originalConsoleError.apply(console, args);
+    }
+  };
+
+  window.addEventListener('error', function(event) {
+    var details = event.error ? getErrorDetails(event.error) : {
+      message: event.message || 'Script error',
+      name: 'GlobalError',
+      stack: null
+    };
+    postToParent({
+      type: 'error',
+      source: 'global',
+      message: details.message,
+      name: details.name,
+      stack: details.stack,
+      timestamp: Date.now()
+    });
+  });
+
+  window.addEventListener('unhandledrejection', function(event) {
+    var details = getErrorDetails(event.reason);
+    postToParent({
+      type: 'error',
+      source: 'unhandledrejection',
+      message: details.message || 'Unhandled Promise Rejection',
+      name: details.name || 'UnhandledRejection',
+      stack: details.stack,
+      timestamp: Date.now()
+    });
+  });
+
+  // 2. Prevent Scroll Chaining
+(function() {
+  if (window.__GEMINI_SCROLL_CHAINING_GUARD_INSTALLED__) {
+    return;
+  }
+  window.__GEMINI_SCROLL_CHAINING_GUARD_INSTALLED__ = true;
+
+  var SCROLL_KEYS = {
+    'ArrowUp': 1, 'ArrowDown': 1, 'ArrowLeft': 1, 'ArrowRight': 1,
+    ' ': 1, 'Spacebar': 1, 'PageUp': 1, 'PageDown': 1, 'Home': 1, 'End': 1
+  };
+  var HORIZONTAL_KEYS = { 'ArrowLeft': 1, 'ArrowRight': 1 };
+  var SPACE_KEYS = { ' ': 1, 'Spacebar': 1 };
+  var INTERACTIVE_SPACE_SELECTOR =
+    "button, a, summary, [role='button'], [role='checkbox'], [role='tab'], [role='switch'], [role='menuitem'], [role='option'], [role='radio'], [role='slider']";
+
+  function isTextEntryTarget(target) {
+    if (!target) return false;
+    var tagName = target.tagName;
+    return tagName === 'INPUT' || tagName === 'TEXTAREA' ||
+      tagName === 'SELECT' || target.isContentEditable === true;
+  }
+
+  function isInteractiveSpaceTarget(target) {
+    if (!target) return false;
+    var tagName = target.tagName;
+    if (tagName === 'BUTTON' || tagName === 'A' || tagName === 'SUMMARY') {
+      return true;
+    }
+    return typeof target.closest === 'function' && Boolean(target.closest(INTERACTIVE_SPACE_SELECTOR));
+  }
+
+  function canScroll(node, horizontal) {
+    var overflows = horizontal ? node.scrollWidth > node.clientWidth
+                               : node.scrollHeight > node.clientHeight;
+    if (!overflows) return false;
+    var style = window.getComputedStyle(node);
+    var overflow = horizontal ? style.overflowX : style.overflowY;
+    return overflow === 'auto' || overflow === 'scroll';
+  }
+
+  function hasScrollableAncestor(target, horizontal) {
+    var node = target;
+    while (node && node !== document.documentElement) {
+      if (canScroll(node, horizontal)) return true;
+      node = node.parentElement;
+    }
+    return false;
+  }
+
+  function rootCanScroll(horizontal) {
+    var scroller = document.scrollingElement || document.documentElement;
+    if (!scroller) return false;
+    return horizontal ? scroller.scrollWidth > window.innerWidth + 1
+                      : scroller.scrollHeight > window.innerHeight + 1;
+  }
+
+  window.addEventListener('keydown', function(event) {
+    if (!SCROLL_KEYS[event.key]) return;
+    if (event.defaultPrevented) return;
+    if (event.altKey || event.metaKey || event.ctrlKey) return;
+    if (isTextEntryTarget(event.target)) return;
+    if (SPACE_KEYS[event.key] && isInteractiveSpaceTarget(event.target)) return;
+
+    var horizontal = !!HORIZONTAL_KEYS[event.key];
+    if (rootCanScroll(horizontal)) return;
+    if (hasScrollableAncestor(event.target, horizontal)) return;
+
+    event.preventDefault();
+  }, { passive: false });
+})();
+})();</script>
+<script data-bard-client-injected="true">(function() {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return;
+  }
+  var SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+  var PROTOCOL_RELATIVE_RE = /^\/\/[^/\s\\]/;
+
+  function postBlocked(href) {
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage(
+        {
+          type: 'blockedRelativeNavigation',
+          href: typeof href === 'string' ? href.slice(0, 200) : ''
+        },
+        '*'
+      );
+    }
+  }
+
+  function parseHttpUrl(raw) {
+    try {
+      var parsed = new URL(raw);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return parsed;
+      }
+    } catch (err) {}
+    return null;
+  }
+
+  // SafeContentFrame runs on protocol 'blob:' with origin 'https://<hash>.scf.usercontent.goog'
+  // (or on 'https:' under unsafeDocumentWrite), so compare origin regardless of loc.protocol.
+  function isSameSandboxOriginHttpUrl(parsed) {
+    var loc = window.location;
+    return Boolean(loc && loc.origin && loc.origin !== 'null' && parsed.origin === loc.origin);
+  }
+
+  function isSameDocumentHashUrl(parsed) {
+    var loc = window.location;
+    if (!loc || !parsed.hash) {
+      return false;
+    }
+    return (
+      parsed.protocol === loc.protocol &&
+      parsed.origin === loc.origin &&
+      parsed.pathname === loc.pathname &&
+      parsed.search === loc.search
+    );
+  }
+
+  // Action-less forms and href="" resolve to the current blob: URL (plus a query string for GET),
+  // which cannot be re-fetched and lands on an error page instead of reloading the preview.
+  function isCurrentBlobDocumentUrl(parsed) {
+    var loc = window.location;
+    if (!loc || loc.protocol !== 'blob:' || parsed.protocol !== 'blob:') {
+      return false;
+    }
+    var currentHref = typeof loc.href === 'string' ? loc.href : '';
+    return parsed.href.split(/[?#]/)[0] === currentHref.split(/[?#]/)[0];
+  }
+
+  function getExternalBaseUrl() {
+    var baseEl = document.querySelector('base[href]');
+    if (!baseEl) {
+      return null;
+    }
+    var rawBase = (baseEl.getAttribute('href') || '').trim();
+    if (!rawBase) {
+      return null;
+    }
+    var candidate = PROTOCOL_RELATIVE_RE.test(rawBase) ? 'https:' + rawBase : rawBase;
+    var parsed = parseHttpUrl(candidate);
+    if (!parsed || isSameSandboxOriginHttpUrl(parsed)) {
+      return null;
+    }
+    return parsed;
+  }
+
+  function getTargetElement(target) {
+    if (!target) {
+      return null;
+    }
+    return target.nodeType === 1 ? target : target.parentElement || null;
+  }
+
+  function isPrimaryUnmodifiedClick(event) {
+    return (
+      (typeof event.button !== 'number' || event.button === 0) &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.shiftKey &&
+      !event.altKey
+    );
+  }
+
+  function openExternalUrl(url) {
+    if (typeof window.open === 'function') {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    }
+  }
+
+  function handleExternalOrSameOriginHttp(event, rawHref, parsed, targetAttr, forceOpenInNewTab) {
+    if (isSameDocumentHashUrl(parsed)) {
+      return;
+    }
+    if (isSameSandboxOriginHttpUrl(parsed)) {
+      event.preventDefault();
+      postBlocked(rawHref);
+      return;
+    }
+    if ((forceOpenInNewTab || targetAttr !== '_blank') && isPrimaryUnmodifiedClick(event)) {
+      event.preventDefault();
+      openExternalUrl(parsed.href);
+    }
+  }
+
+  // Bubble phase on window so guest SPA routers and document click listeners that call
+  // event.preventDefault() run before this fallback intercepts the navigation.
+  window.addEventListener('click', function(event) {
+    if (event.defaultPrevented) {
+      return;
+    }
+    var element = getTargetElement(event.target);
+    if (!element || typeof element.closest !== 'function') {
+      return;
+    }
+    var anchor = element.closest('a[href], area[href]');
+    if (!anchor || anchor.hasAttribute('download')) {
+      return;
+    }
+    var rawHref = (anchor.getAttribute('href') || '').trim();
+    // Empty href="" is a cross-document navigation to the current document (or <base href>), so it
+    // falls through to the external-base / blocked handling below instead of returning early.
+    if (rawHref.charAt(0) === '#') {
+      return;
+    }
+    var targetAttr = (anchor.getAttribute('target') || '').trim().toLowerCase();
+    var isBlob = Boolean(window.location && window.location.protocol === 'blob:');
+
+    if (PROTOCOL_RELATIVE_RE.test(rawHref)) {
+      var protoUrl = parseHttpUrl('https:' + rawHref);
+      if (protoUrl) {
+        handleExternalOrSameOriginHttp(event, rawHref, protoUrl, targetAttr, isBlob);
+      }
+      return;
+    }
+
+    if (SCHEME_RE.test(rawHref)) {
+      var scheme = rawHref.slice(0, rawHref.indexOf(':') + 1).toLowerCase();
+      if (scheme === 'file:') {
+        event.preventDefault();
+        postBlocked(rawHref);
+        return;
+      }
+      if (scheme !== 'http:' && scheme !== 'https:') {
+        return;
+      }
+      var httpUrl = parseHttpUrl(rawHref);
+      if (httpUrl) {
+        handleExternalOrSameOriginHttp(event, rawHref, httpUrl, targetAttr, false);
+      }
+      return;
+    }
+
+    var externalBase = getExternalBaseUrl();
+    if (externalBase) {
+      try {
+        var resolvedExternal = new URL(rawHref, externalBase.href);
+        if (resolvedExternal.protocol === 'http:' || resolvedExternal.protocol === 'https:') {
+          if (targetAttr !== '_blank' && isPrimaryUnmodifiedClick(event)) {
+            event.preventDefault();
+            openExternalUrl(resolvedExternal.href);
+          }
+          return;
+        }
+      } catch (err) {}
+    }
+
+    event.preventDefault();
+    postBlocked(rawHref);
+  });
+
+  // Bubble-phase submit fallback so relative/same-origin/actionless <form> submissions are blocked
+  // on browsers without Navigation API and on target="_blank" forms while preserving SPA onSubmit
+  // handlers that call event.preventDefault() and in-document method="dialog" forms.
+  window.addEventListener('submit', function(event) {
+    if (event.defaultPrevented) {
+      return;
+    }
+    var element = getTargetElement(event.target);
+    if (!element) {
+      return;
+    }
+    var form =
+      element.tagName && element.tagName.toUpperCase() === 'FORM'
+        ? element
+        : typeof element.closest === 'function'
+          ? element.closest('form')
+          : null;
+    if (!form || typeof form.getAttribute !== 'function') {
+      return;
+    }
+    var submitter = event.submitter;
+    var hasSubmitterMethod = Boolean(
+      submitter && typeof submitter.hasAttribute === 'function' && submitter.hasAttribute('formmethod')
+    );
+    var method = (
+      (hasSubmitterMethod ? submitter.getAttribute('formmethod') : form.getAttribute('method')) || ''
+    )
+      .trim()
+      .toLowerCase();
+    if (method === 'dialog') {
+      return;
+    }
+    var hasSubmitterAction = Boolean(
+      submitter && typeof submitter.hasAttribute === 'function' && submitter.hasAttribute('formaction')
+    );
+    var rawAction = (
+      (hasSubmitterAction ? submitter.getAttribute('formaction') : form.getAttribute('action')) || ''
+    ).trim();
+
+    if (PROTOCOL_RELATIVE_RE.test(rawAction)) {
+      var protoActionUrl = parseHttpUrl('https:' + rawAction);
+      if (protoActionUrl && isSameSandboxOriginHttpUrl(protoActionUrl)) {
+        event.preventDefault();
+        postBlocked(rawAction);
+      }
+      return;
+    }
+
+    if (SCHEME_RE.test(rawAction)) {
+      var actionScheme = rawAction.slice(0, rawAction.indexOf(':') + 1).toLowerCase();
+      if (actionScheme === 'file:') {
+        event.preventDefault();
+        postBlocked(rawAction);
+        return;
+      }
+      if (actionScheme !== 'http:' && actionScheme !== 'https:') {
+        return;
+      }
+      var httpActionUrl = parseHttpUrl(rawAction);
+      if (httpActionUrl && isSameSandboxOriginHttpUrl(httpActionUrl)) {
+        event.preventDefault();
+        postBlocked(rawAction);
+      }
+      return;
+    }
+
+    var externalBase = getExternalBaseUrl();
+    if (externalBase) {
+      try {
+        var resolvedAction = new URL(rawAction, externalBase.href);
+        if (
+          (resolvedAction.protocol === 'http:' || resolvedAction.protocol === 'https:') &&
+          !isSameSandboxOriginHttpUrl(resolvedAction)
+        ) {
+          return;
+        }
+      } catch (err) {}
+    }
+
+    event.preventDefault();
+    postBlocked(rawAction);
+  });
+
+  // Defense-in-depth for cross-document relative navigations that bypass click/submit (for example
+  // programmatic form.submit() or clicks whose propagation was stopped without preventDefault).
+  if (window.navigation && typeof window.navigation.addEventListener === 'function') {
+    window.navigation.addEventListener('navigate', function(event) {
+      if (
+        event.defaultPrevented ||
+        !event.cancelable ||
+        event.hashChange ||
+        event.downloadRequest ||
+        event.navigationType === 'reload'
+      ) {
+        return;
+      }
+      var dest = event.destination;
+      if (!dest || dest.sameDocument) {
+        return;
+      }
+      var destUrl = typeof dest.url === 'string' ? dest.url.trim() : '';
+      var isBlockedDest = false;
+      if (!destUrl || destUrl === 'about:blank' || destUrl === 'about:blank#blocked') {
+        isBlockedDest = true;
+      } else {
+        try {
+          var parsedDest = new URL(destUrl);
+          if (
+            parsedDest.protocol === 'file:' ||
+            ((parsedDest.protocol === 'http:' || parsedDest.protocol === 'https:') &&
+              isSameSandboxOriginHttpUrl(parsedDest)) ||
+            isCurrentBlobDocumentUrl(parsedDest)
+          ) {
+            isBlockedDest = true;
+          }
+        } catch (err) {
+          isBlockedDest = true;
+        }
+      }
+      if (!isBlockedDest) {
+        return;
+      }
+      event.preventDefault();
+      var sourceEl = event.sourceElement;
+      var reportedHref = '';
+      if (sourceEl && typeof sourceEl.getAttribute === 'function') {
+        reportedHref = (
+          sourceEl.getAttribute('formaction') ||
+          sourceEl.getAttribute('href') ||
+          sourceEl.getAttribute('action') ||
+          ''
+        ).trim();
+        if (!reportedHref && sourceEl.form && typeof sourceEl.form.getAttribute === 'function') {
+          reportedHref = (sourceEl.form.getAttribute('action') || '').trim();
+        }
+      }
+      if (
+        !reportedHref &&
+        destUrl &&
+        destUrl.charAt(0) !== ':' &&
+        destUrl.indexOf('blob:') !== 0 &&
+        destUrl !== 'about:blank' &&
+        destUrl !== 'about:blank#blocked'
+      ) {
+        reportedHref = destUrl;
+      }
+      postBlocked(reportedHref);
+    });
+  }
+})();</script>
+<script data-bard-client-injected="true">(function() {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return;
+  }
+  var OVERLAY_SELECTOR =
+    'dialog[open], [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], [role="combobox"][aria-expanded="true"]';
+
+  function isVisibleOverlay(element) {
+    if (element.closest('[hidden], [aria-hidden="true"], [inert]')) {
+      return false;
+    }
+    if (window.getComputedStyle(element).visibility === 'hidden') {
+      return false;
+    }
+    for (var cur = element; cur; cur = cur.parentElement) {
+      if (window.getComputedStyle(cur).display === 'none') {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function hasOpenOverlay() {
+    var candidates = document.querySelectorAll(OVERLAY_SELECTOR);
+    for (var i = 0; i < candidates.length; i++) {
+      if (isVisibleOverlay(candidates[i])) {
+        return true;
+      }
+    }
+    try {
+      if (document.querySelector('[popover]:popover-open')) {
+        return true;
+      }
+    } catch (err) {}
+    return false;
+  }
+
+  function isNonEmptySearchInput(target) {
+    return Boolean(target) &&
+      target.tagName === 'INPUT' &&
+      typeof target.type === 'string' &&
+      target.type.toLowerCase() === 'search' &&
+      typeof target.value === 'string' &&
+      target.value.length > 0;
+  }
+
+  function hasTextSelection() {
+    var selection = typeof window.getSelection === 'function' ? window.getSelection() : null;
+    return Boolean(selection) && !selection.isCollapsed && String(selection.toString()).trim().length > 0;
+  }
+
+  function isPlainEscape(event) {
+    return event.key === 'Escape' &&
+      !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
+      !event.isComposing && !event.repeat && event.keyCode !== 229;
+  }
+
+  var blockedOnCapture = false;
+  window.addEventListener('keydown', function(event) {
+    if (event.key === 'Escape') {
+      blockedOnCapture =
+        hasOpenOverlay() || isNonEmptySearchInput(event.target) || hasTextSelection();
+    }
+  }, { capture: true });
+
+  window.addEventListener('keydown', function(event) {
+    if (!isPlainEscape(event) || event.defaultPrevented || blockedOnCapture) {
+      return;
+    }
+    setTimeout(function() {
+      if (event.defaultPrevented) {
+        return;
+      }
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage({ type: 'escapeKey' }, '*');
+      }
+    }, 0);
+  });
+})();</script>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <title>BLACK BEST — Contador de Ventas</title>
+
+  <!-- Meta etiquetas PWA para pantalla de inicio -->
+  <meta name="theme-color" content="#090714">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="BLACK BEST">
+  <meta name="description" content="Contador de ventas e inventario para BLACK BEST con promociones y soporte PWA.">
+
+  <script>
+    // Corona SVG de BLACK BEST usada tanto en manifest dinámico como en apple-touch-icon
+    const BLACK_BEST_CROWN_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+      <defs>
+        <radialGradient id="auroraCrown" cx="50%" cy="28%" r="72%">
+          <stop offset="0%" stop-color="#e879f9"/>
+          <stop offset="42%" stop-color="#7c3aed"/>
+          <stop offset="82%" stop-color="#111833"/>
+          <stop offset="100%" stop-color="#090714"/>
+        </radialGradient>
+        <linearGradient id="crownGold" x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stop-color="#fef08a"/>
+          <stop offset="55%" stop-color="#f5d0fe"/>
+          <stop offset="100%" stop-color="#c084fc"/>
+        </linearGradient>
+      </defs>
+      <rect width="512" height="512" rx="116" fill="url(#auroraCrown)"/>
+      <circle cx="256" cy="144" r="18" fill="#fef08a"/>
+      <circle cx="122" cy="196" r="14" fill="#e879f9"/>
+      <circle cx="390" cy="196" r="14" fill="#e879f9"/>
+      <path d="M112 346l24-132 82 74 38-112 38 112 82-74 24 132H112zm0 30h288v34H112z" fill="url(#crownGold)"/>
+    </svg>`;
+
+    const CROWN_ICON_DATA_URL = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(BLACK_BEST_CROWN_SVG);
+
+    function getManifestObject() {
+      return {
+        name: 'BLACK BEST — Contador de Ventas',
+        short_name: 'BLACK BEST',
+        start_url: './',
+        scope: './',
+        display: 'standalone',
+        orientation: 'portrait',
+        background_color: '#090714',
+        theme_color: '#090714',
+        description: 'Contador de ventas, promociones e inventario para BLACK BEST.',
+        icons: [
+          {
+            src: CROWN_ICON_DATA_URL,
+            sizes: '192x192',
+            type: 'image/svg+xml',
+            purpose: 'any'
+          },
+          {
+            src: CROWN_ICON_DATA_URL,
+            sizes: '512x512',
+            type: 'image/svg+xml',
+            purpose: 'any maskable'
+          }
+        ]
+      };
+    }
+
+    (function injectPwaAssets() {
+      try {
+        const appleTouch = document.createElement('link');
+        appleTouch.rel = 'apple-touch-icon';
+        appleTouch.sizes = '180x180';
+        appleTouch.href = CROWN_ICON_DATA_URL;
+        document.head.appendChild(appleTouch);
+
+        const favicon = document.createElement('link');
+        favicon.rel = 'icon';
+        favicon.type = 'image/svg+xml';
+        favicon.href = CROWN_ICON_DATA_URL;
+        document.head.appendChild(favicon);
+
+        const manifestBlob = new Blob([JSON.stringify(getManifestObject(), null, 2)], {
+          type: 'application/manifest+json'
+        });
+        const manifestLink = document.createElement('link');
+        manifestLink.rel = 'manifest';
+        manifestLink.href = URL.createObjectURL(manifestBlob);
+        document.head.appendChild(manifestLink);
+      } catch (err) {
+        console.warn('No se pudo inyectar el manifest dinámico:', err);
+      }
+    })();
+  </script><link rel="apple-touch-icon" sizes="180x180" href="data:image/svg+xml;charset=utf-8,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%20512%20512%22%3E%0A%20%20%20%20%20%20%3Cdefs%3E%0A%20%20%20%20%20%20%20%20%3CradialGradient%20id%3D%22auroraCrown%22%20cx%3D%2250%25%22%20cy%3D%2228%25%22%20r%3D%2272%25%22%3E%0A%20%20%20%20%20%20%20%20%20%20%3Cstop%20offset%3D%220%25%22%20stop-color%3D%22%23e879f9%22%2F%3E%0A%20%20%20%20%20%20%20%20%20%20%3Cstop%20offset%3D%2242%25%22%20stop-color%3D%22%237c3aed%22%2F%3E%0A%20%20%20%20%20%20%20%20%20%20%3Cstop%20offset%3D%2282%25%22%20stop-color%3D%22%23111833%22%2F%3E%0A%20%20%20%20%20%20%20%20%20%20%3Cstop%20offset%3D%22100%25%22%20stop-color%3D%22%23090714%22%2F%3E%0A%20%20%20%20%20%20%20%20%3C%2FradialGradient%3E%0A%20%20%20%20%20%20%20%20%3ClinearGradient%20id%3D%22crownGold%22%20x1%3D%220%25%22%20y1%3D%220%25%22%20x2%3D%22100%25%22%20y2%3D%22100%25%22%3E%0A%20%20%20%20%20%20%20%20%20%20%3Cstop%20offset%3D%220%25%22%20stop-color%3D%22%23fef08a%22%2F%3E%0A%20%20%20%20%20%20%20%20%20%20%3Cstop%20offset%3D%2255%25%22%20stop-color%3D%22%23f5d0fe%22%2F%3E%0A%20%20%20%20%20%20%20%20%20%20%3Cstop%20offset%3D%22100%25%22%20stop-color%3D%22%23c084fc%22%2F%3E%0A%20%20%20%20%20%20%20%20%3C%2FlinearGradient%3E%0A%20%20%20%20%20%20%3C%2Fdefs%3E%0A%20%20%20%20%20%20%3Crect%20width%3D%22512%22%20height%3D%22512%22%20rx%3D%22116%22%20fill%3D%22url(%23auroraCrown)%22%2F%3E%0A%20%20%20%20%20%20%3Ccircle%20cx%3D%22256%22%20cy%3D%22144%22%20r%3D%2218%22%20fill%3D%22%23fef08a%22%2F%3E%0A%20%20%20%20%20%20%3Ccircle%20cx%3D%22122%22%20cy%3D%22196%22%20r%3D%2214%22%20fill%3D%22%23e879f9%22%2F%3E%0A%20%20%20%20%20%20%3Ccircle%20cx%3D%22390%22%20cy%3D%22196%22%20r%3D%2214%22%20fill%3D%22%23e879f9%22%2F%3E%0A%20%20%20%20%20%20%3Cpath%20d%3D%22M112%20346l24-132%2082%2074%2038-112%2038%20112%2082-74%2024%20132H112zm0%2030h288v34H112z%22%20fill%3D%22url(%23crownGold)%22%2F%3E%0A%20%20%20%20%3C%2Fsvg%3E"><link rel="icon" type="image/svg+xml" href="data:image/svg+xml;charset=utf-8,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%20512%20512%22%3E%0A%20%20%20%20%20%20%3Cdefs%3E%0A%20%20%20%20%20%20%20%20%3CradialGradient%20id%3D%22auroraCrown%22%20cx%3D%2250%25%22%20cy%3D%2228%25%22%20r%3D%2272%25%22%3E%0A%20%20%20%20%20%20%20%20%20%20%3Cstop%20offset%3D%220%25%22%20stop-color%3D%22%23e879f9%22%2F%3E%0A%20%20%20%20%20%20%20%20%20%20%3Cstop%20offset%3D%2242%25%22%20stop-color%3D%22%237c3aed%22%2F%3E%0A%20%20%20%20%20%20%20%20%20%20%3Cstop%20offset%3D%2282%25%22%20stop-color%3D%22%23111833%22%2F%3E%0A%20%20%20%20%20%20%20%20%20%20%3Cstop%20offset%3D%22100%25%22%20stop-color%3D%22%23090714%22%2F%3E%0A%20%20%20%20%20%20%20%20%3C%2FradialGradient%3E%0A%20%20%20%20%20%20%20%20%3ClinearGradient%20id%3D%22crownGold%22%20x1%3D%220%25%22%20y1%3D%220%25%22%20x2%3D%22100%25%22%20y2%3D%22100%25%22%3E%0A%20%20%20%20%20%20%20%20%20%20%3Cstop%20offset%3D%220%25%22%20stop-color%3D%22%23fef08a%22%2F%3E%0A%20%20%20%20%20%20%20%20%20%20%3Cstop%20offset%3D%2255%25%22%20stop-color%3D%22%23f5d0fe%22%2F%3E%0A%20%20%20%20%20%20%20%20%20%20%3Cstop%20offset%3D%22100%25%22%20stop-color%3D%22%23c084fc%22%2F%3E%0A%20%20%20%20%20%20%20%20%3C%2FlinearGradient%3E%0A%20%20%20%20%20%20%3C%2Fdefs%3E%0A%20%20%20%20%20%20%3Crect%20width%3D%22512%22%20height%3D%22512%22%20rx%3D%22116%22%20fill%3D%22url(%23auroraCrown)%22%2F%3E%0A%20%20%20%20%20%20%3Ccircle%20cx%3D%22256%22%20cy%3D%22144%22%20r%3D%2218%22%20fill%3D%22%23fef08a%22%2F%3E%0A%20%20%20%20%20%20%3Ccircle%20cx%3D%22122%22%20cy%3D%22196%22%20r%3D%2214%22%20fill%3D%22%23e879f9%22%2F%3E%0A%20%20%20%20%20%20%3Ccircle%20cx%3D%22390%22%20cy%3D%22196%22%20r%3D%2214%22%20fill%3D%22%23e879f9%22%2F%3E%0A%20%20%20%20%20%20%3Cpath%20d%3D%22M112%20346l24-132%2082%2074%2038-112%2038%20112%2082-74%2024%20132H112zm0%2030h288v34H112z%22%20fill%3D%22url(%23crownGold)%22%2F%3E%0A%20%20%20%20%3C%2Fsvg%3E"><link rel="manifest" href="blob:https://3n8zbuoc4bnzhwq81pggwu0yt35hx9rifwgoh32o6au4rkj7oh-h994388388.scf.usercontent.goog/fbce48c7-877e-4649-88e1-2441d5436996">
+
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&amp;display=swap" rel="stylesheet">
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', 'system-ui', 'sans-serif'],
+          },
+          colors: {
+            obsidian: '#090714',
+            midnight: '#0e1326',
+            'midnight-light': '#161d38',
+            aurora: {
+              400: '#c084fc',
+              500: '#a855f7',
+              600: '#7c3aed',
+              700: '#6d28d9',
+            }
+          },
+          boxShadow: {
+            'aurora': '0 0 28px -4px rgba(168, 85, 247, 0.42)',
+            'aurora-sm': '0 0 14px -2px rgba(124, 58, 237, 0.45)',
+            'card': '0 12px 34px -12px rgba(0, 0, 0, 0.8)',
+          }
+        }
+      }
+    }
+  </script>
+  <style>
+    :root {
+      --safe-top: env(safe-area-inset-top, 0px);
+      --safe-bottom: env(safe-area-inset-bottom, 0px);
+    }
+
+    body {
+      background-color: #090714;
+      color: #f8fafc;
+      font-family: 'Inter', system-ui, sans-serif;
+      -webkit-tap-highlight-color: transparent;
+      overflow-x: hidden;
+      padding-top: var(--safe-top);
+      padding-bottom: calc(5.5rem + var(--safe-bottom));
+    }
+
+    /* Fondo negro/azul profundo con aurora morada brillante */
+    .aurora-bg {
+      position: fixed;
+      inset: 0;
+      height: 460px;
+      background:
+        radial-gradient(ellipse 75% 58% at 50% -12%, rgba(168, 85, 247, 0.34), transparent 72%),
+        radial-gradient(ellipse 52% 45% at 88% 12%, rgba(192, 132, 252, 0.2), transparent 68%),
+        radial-gradient(ellipse 58% 48% at 12% 18%, rgba(37, 99, 235, 0.22), transparent 70%);
+      pointer-events: none;
+      z-index: 0;
+    }
+
+    .glass-card {
+      background: linear-gradient(145deg, rgba(17, 23, 46, 0.94), rgba(9, 12, 26, 0.97));
+      border: 1px solid rgba(168, 85, 247, 0.22);
+      box-shadow: 0 12px 34px -12px rgba(0, 0, 0, 0.8);
+    }
+
+    .glass-card-active {
+      background: linear-gradient(145deg, rgba(35, 21, 70, 0.96), rgba(14, 19, 38, 0.99));
+      border: 1px solid rgba(192, 132, 252, 0.85);
+      box-shadow: 0 0 24px -4px rgba(168, 85, 247, 0.45);
+    }
+
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: #090714;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #272342;
+      border-radius: 9999px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: #7c3aed;
+    }
+
+    @keyframes fadeSlideUp {
+      from { opacity: 0; transform: translateY(10px) scale(0.98); }
+      to { opacity: 1; transform: translateY(0) scale(1); }
+    }
+    .animate-fade-up {
+      animation: fadeSlideUp 0.22s ease-out forwards;
+    }
+
+    input, select, button {
+      font-size: 16px;
+    }
+  </style>
+<style>*, ::before, ::after{--tw-border-spacing-x:0;--tw-border-spacing-y:0;--tw-translate-x:0;--tw-translate-y:0;--tw-rotate:0;--tw-skew-x:0;--tw-skew-y:0;--tw-scale-x:1;--tw-scale-y:1;--tw-pan-x: ;--tw-pan-y: ;--tw-pinch-zoom: ;--tw-scroll-snap-strictness:proximity;--tw-gradient-from-position: ;--tw-gradient-via-position: ;--tw-gradient-to-position: ;--tw-ordinal: ;--tw-slashed-zero: ;--tw-numeric-figure: ;--tw-numeric-spacing: ;--tw-numeric-fraction: ;--tw-ring-inset: ;--tw-ring-offset-width:0px;--tw-ring-offset-color:#fff;--tw-ring-color:rgb(59 130 246 / 0.5);--tw-ring-offset-shadow:0 0 #0000;--tw-ring-shadow:0 0 #0000;--tw-shadow:0 0 #0000;--tw-shadow-colored:0 0 #0000;--tw-blur: ;--tw-brightness: ;--tw-contrast: ;--tw-grayscale: ;--tw-hue-rotate: ;--tw-invert: ;--tw-saturate: ;--tw-sepia: ;--tw-drop-shadow: ;--tw-backdrop-blur: ;--tw-backdrop-brightness: ;--tw-backdrop-contrast: ;--tw-backdrop-grayscale: ;--tw-backdrop-hue-rotate: ;--tw-backdrop-invert: ;--tw-backdrop-opacity: ;--tw-backdrop-saturate: ;--tw-backdrop-sepia: ;--tw-contain-size: ;--tw-contain-layout: ;--tw-contain-paint: ;--tw-contain-style: }::backdrop{--tw-border-spacing-x:0;--tw-border-spacing-y:0;--tw-translate-x:0;--tw-translate-y:0;--tw-rotate:0;--tw-skew-x:0;--tw-skew-y:0;--tw-scale-x:1;--tw-scale-y:1;--tw-pan-x: ;--tw-pan-y: ;--tw-pinch-zoom: ;--tw-scroll-snap-strictness:proximity;--tw-gradient-from-position: ;--tw-gradient-via-position: ;--tw-gradient-to-position: ;--tw-ordinal: ;--tw-slashed-zero: ;--tw-numeric-figure: ;--tw-numeric-spacing: ;--tw-numeric-fraction: ;--tw-ring-inset: ;--tw-ring-offset-width:0px;--tw-ring-offset-color:#fff;--tw-ring-color:rgb(59 130 246 / 0.5);--tw-ring-offset-shadow:0 0 #0000;--tw-ring-shadow:0 0 #0000;--tw-shadow:0 0 #0000;--tw-shadow-colored:0 0 #0000;--tw-blur: ;--tw-brightness: ;--tw-contrast: ;--tw-grayscale: ;--tw-hue-rotate: ;--tw-invert: ;--tw-saturate: ;--tw-sepia: ;--tw-drop-shadow: ;--tw-backdrop-blur: ;--tw-backdrop-brightness: ;--tw-backdrop-contrast: ;--tw-backdrop-grayscale: ;--tw-backdrop-hue-rotate: ;--tw-backdrop-invert: ;--tw-backdrop-opacity: ;--tw-backdrop-saturate: ;--tw-backdrop-sepia: ;--tw-contain-size: ;--tw-contain-layout: ;--tw-contain-paint: ;--tw-contain-style: }/* ! tailwindcss v3.4.17 | MIT License | https://tailwindcss.com */*,::after,::before{box-sizing:border-box;border-width:0;border-style:solid;border-color:#e5e7eb}::after,::before{--tw-content:''}:host,html{line-height:1.5;-webkit-text-size-adjust:100%;-moz-tab-size:4;tab-size:4;font-family:Inter, system-ui, sans-serif;font-feature-settings:normal;font-variation-settings:normal;-webkit-tap-highlight-color:transparent}body{margin:0;line-height:inherit}hr{height:0;color:inherit;border-top-width:1px}abbr:where([title]){-webkit-text-decoration:underline dotted;text-decoration:underline dotted}h1,h2,h3,h4,h5,h6{font-size:inherit;font-weight:inherit}a{color:inherit;text-decoration:inherit}b,strong{font-weight:bolder}code,kbd,pre,samp{font-family:ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;font-feature-settings:normal;font-variation-settings:normal;font-size:1em}small{font-size:80%}sub,sup{font-size:75%;line-height:0;position:relative;vertical-align:baseline}sub{bottom:-.25em}sup{top:-.5em}table{text-indent:0;border-color:inherit;border-collapse:collapse}button,input,optgroup,select,textarea{font-family:inherit;font-feature-settings:inherit;font-variation-settings:inherit;font-size:100%;font-weight:inherit;line-height:inherit;letter-spacing:inherit;color:inherit;margin:0;padding:0}button,select{text-transform:none}button,input:where([type=button]),input:where([type=reset]),input:where([type=submit]){-webkit-appearance:button;background-color:transparent;background-image:none}:-moz-focusring{outline:auto}:-moz-ui-invalid{box-shadow:none}progress{vertical-align:baseline}::-webkit-inner-spin-button,::-webkit-outer-spin-button{height:auto}[type=search]{-webkit-appearance:textfield;outline-offset:-2px}::-webkit-search-decoration{-webkit-appearance:none}::-webkit-file-upload-button{-webkit-appearance:button;font:inherit}summary{display:list-item}blockquote,dd,dl,figure,h1,h2,h3,h4,h5,h6,hr,p,pre{margin:0}fieldset{margin:0;padding:0}legend{padding:0}menu,ol,ul{list-style:none;margin:0;padding:0}dialog{padding:0}textarea{resize:vertical}input::placeholder,textarea::placeholder{opacity:1;color:#9ca3af}[role=button],button{cursor:pointer}:disabled{cursor:default}audio,canvas,embed,iframe,img,object,svg,video{display:block;vertical-align:middle}img,video{max-width:100%;height:auto}[hidden]:where(:not([hidden=until-found])){display:none}.pointer-events-none{pointer-events:none}.fixed{position:fixed}.absolute{position:absolute}.relative{position:relative}.inset-0{inset:0px}.-right-5{right:-1.25rem}.-top-5{top:-1.25rem}.bottom-5{bottom:1.25rem}.left-1\/2{left:50%}.z-10{z-index:10}.z-50{z-index:50}.mx-auto{margin-left:auto;margin-right:auto}.mb-1{margin-bottom:0.25rem}.mb-1\.5{margin-bottom:0.375rem}.mb-2{margin-bottom:0.5rem}.mb-3{margin-bottom:0.75rem}.mb-4{margin-bottom:1rem}.mb-5{margin-bottom:1.25rem}.mr-1{margin-right:0.25rem}.mt-0\.5{margin-top:0.125rem}.mt-1{margin-top:0.25rem}.mt-1\.5{margin-top:0.375rem}.mt-5{margin-top:1.25rem}.block{display:block}.inline-block{display:inline-block}.flex{display:flex}.grid{display:grid}.hidden{display:none}.h-1\.5{height:0.375rem}.h-11{height:2.75rem}.h-14{height:3.5rem}.h-2{height:0.5rem}.h-20{height:5rem}.h-6{height:1.5rem}.h-8{height:2rem}.min-h-screen{min-height:100vh}.w-1\.5{width:0.375rem}.w-11{width:2.75rem}.w-14{width:3.5rem}.w-2{width:0.5rem}.w-20{width:5rem}.w-6{width:1.5rem}.w-full{width:100%}.w-8{width:2rem}.min-w-0{min-width:0px}.max-w-lg{max-width:32rem}.max-w-sm{max-width:24rem}.max-w-\[140px\]{max-width:140px}.flex-1{flex:1 1 0%}.shrink-0{flex-shrink:0}.-translate-x-1\/2{--tw-translate-x:-50%;transform:translate(var(--tw-translate-x), var(--tw-translate-y)) rotate(var(--tw-rotate)) skewX(var(--tw-skew-x)) skewY(var(--tw-skew-y)) scaleX(var(--tw-scale-x)) scaleY(var(--tw-scale-y))}.translate-y-2{--tw-translate-y:0.5rem;transform:translate(var(--tw-translate-x), var(--tw-translate-y)) rotate(var(--tw-rotate)) skewX(var(--tw-skew-x)) skewY(var(--tw-skew-y)) scaleX(var(--tw-scale-x)) scaleY(var(--tw-scale-y))}.translate-y-0{--tw-translate-y:0px;transform:translate(var(--tw-translate-x), var(--tw-translate-y)) rotate(var(--tw-rotate)) skewX(var(--tw-skew-x)) skewY(var(--tw-skew-y)) scaleX(var(--tw-scale-x)) scaleY(var(--tw-scale-y))}.grid-cols-1{grid-template-columns:repeat(1, minmax(0, 1fr))}.grid-cols-2{grid-template-columns:repeat(2, minmax(0, 1fr))}.grid-cols-3{grid-template-columns:repeat(3, minmax(0, 1fr))}.flex-wrap{flex-wrap:wrap}.items-start{align-items:flex-start}.items-center{align-items:center}.items-baseline{align-items:baseline}.justify-center{justify-content:center}.justify-between{justify-content:space-between}.gap-1{gap:0.25rem}.gap-1\.5{gap:0.375rem}.gap-2{gap:0.5rem}.gap-2\.5{gap:0.625rem}.gap-3{gap:0.75rem}.gap-x-2{column-gap:0.5rem}.gap-y-0\.5{row-gap:0.125rem}.space-y-2\.5 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(0.625rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(0.625rem * var(--tw-space-y-reverse))}.space-y-3 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(0.75rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(0.75rem * var(--tw-space-y-reverse))}.space-y-4 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(1rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(1rem * var(--tw-space-y-reverse))}.space-y-5 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(1.25rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(1.25rem * var(--tw-space-y-reverse))}.overflow-hidden{overflow:hidden}.truncate{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.whitespace-nowrap{white-space:nowrap}.rounded{border-radius:0.25rem}.rounded-2xl{border-radius:1rem}.rounded-full{border-radius:9999px}.rounded-lg{border-radius:0.5rem}.rounded-xl{border-radius:0.75rem}.rounded-md{border-radius:0.375rem}.border{border-width:1px}.border-t{border-top-width:1px}.border-dashed{border-style:dashed}.border-aurora-400\/30{border-color:rgb(192 132 252 / 0.3)}.border-aurora-400\/40{border-color:rgb(192 132 252 / 0.4)}.border-aurora-500\/30{border-color:rgb(168 85 247 / 0.3)}.border-aurora-500\/35{border-color:rgb(168 85 247 / 0.35)}.border-aurora-500\/40{border-color:rgb(168 85 247 / 0.4)}.border-aurora-500\/50{border-color:rgb(168 85 247 / 0.5)}.border-rose-500\/35{border-color:rgb(244 63 94 / 0.35)}.border-rose-500\/40{border-color:rgb(244 63 94 / 0.4)}.border-slate-700{--tw-border-opacity:1;border-color:rgb(51 65 85 / var(--tw-border-opacity, 1))}.border-slate-700\/80{border-color:rgb(51 65 85 / 0.8)}.border-slate-700\/90{border-color:rgb(51 65 85 / 0.9)}.border-slate-800{--tw-border-opacity:1;border-color:rgb(30 41 59 / var(--tw-border-opacity, 1))}.border-slate-800\/80{border-color:rgb(30 41 59 / 0.8)}.border-aurora-500{--tw-border-opacity:1;border-color:rgb(168 85 247 / var(--tw-border-opacity, 1))}.border-slate-800\/90{border-color:rgb(30 41 59 / 0.9)}.bg-aurora-400{--tw-bg-opacity:1;background-color:rgb(192 132 252 / var(--tw-bg-opacity, 1))}.bg-aurora-500\/15{background-color:rgb(168 85 247 / 0.15)}.bg-aurora-500\/20{background-color:rgb(168 85 247 / 0.2)}.bg-black\/25{background-color:rgb(0 0 0 / 0.25)}.bg-black\/75{background-color:rgb(0 0 0 / 0.75)}.bg-emerald-400{--tw-bg-opacity:1;background-color:rgb(52 211 153 / var(--tw-bg-opacity, 1))}.bg-indigo-500\/20{background-color:rgb(99 102 241 / 0.2)}.bg-midnight-light{--tw-bg-opacity:1;background-color:rgb(22 29 56 / var(--tw-bg-opacity, 1))}.bg-midnight\/90{background-color:rgb(14 19 38 / 0.9)}.bg-obsidian{--tw-bg-opacity:1;background-color:rgb(9 7 20 / var(--tw-bg-opacity, 1))}.bg-obsidian\/90{background-color:rgb(9 7 20 / 0.9)}.bg-rose-500\/15{background-color:rgb(244 63 94 / 0.15)}.bg-rose-600{--tw-bg-opacity:1;background-color:rgb(225 29 72 / var(--tw-bg-opacity, 1))}.bg-slate-800{--tw-bg-opacity:1;background-color:rgb(30 41 59 / var(--tw-bg-opacity, 1))}.bg-transparent{background-color:transparent}.bg-aurora-600\/25{background-color:rgb(124 58 237 / 0.25)}.bg-aurora-600\/30{background-color:rgb(124 58 237 / 0.3)}.bg-midnight{--tw-bg-opacity:1;background-color:rgb(14 19 38 / var(--tw-bg-opacity, 1))}.bg-slate-800\/90{background-color:rgb(30 41 59 / 0.9)}.bg-gradient-to-br{background-image:linear-gradient(to bottom right, var(--tw-gradient-stops))}.bg-gradient-to-r{background-image:linear-gradient(to right, var(--tw-gradient-stops))}.from-aurora-600{--tw-gradient-from:#7c3aed var(--tw-gradient-from-position);--tw-gradient-to:rgb(124 58 237 / 0) var(--tw-gradient-to-position);--tw-gradient-stops:var(--tw-gradient-from), var(--tw-gradient-to)}.from-fuchsia-300{--tw-gradient-from:#f0abfc var(--tw-gradient-from-position);--tw-gradient-to:rgb(240 171 252 / 0) var(--tw-gradient-to-position);--tw-gradient-stops:var(--tw-gradient-from), var(--tw-gradient-to)}.from-fuchsia-500{--tw-gradient-from:#d946ef var(--tw-gradient-from-position);--tw-gradient-to:rgb(217 70 239 / 0) var(--tw-gradient-to-position);--tw-gradient-stops:var(--tw-gradient-from), var(--tw-gradient-to)}.via-aurora-400{--tw-gradient-to:rgb(192 132 252 / 0)  var(--tw-gradient-to-position);--tw-gradient-stops:var(--tw-gradient-from), #c084fc var(--tw-gradient-via-position), var(--tw-gradient-to)}.via-aurora-500{--tw-gradient-to:rgb(168 85 247 / 0)  var(--tw-gradient-to-position);--tw-gradient-stops:var(--tw-gradient-from), #a855f7 var(--tw-gradient-via-position), var(--tw-gradient-to)}.via-aurora-600{--tw-gradient-to:rgb(124 58 237 / 0)  var(--tw-gradient-to-position);--tw-gradient-stops:var(--tw-gradient-from), #7c3aed var(--tw-gradient-via-position), var(--tw-gradient-to)}.to-aurora-500{--tw-gradient-to:#a855f7 var(--tw-gradient-to-position)}.to-fuchsia-500{--tw-gradient-to:#d946ef var(--tw-gradient-to-position)}.to-fuchsia-600{--tw-gradient-to:#c026d3 var(--tw-gradient-to-position)}.to-indigo-300{--tw-gradient-to:#a5b4fc var(--tw-gradient-to-position)}.to-indigo-950{--tw-gradient-to:#1e1b4b var(--tw-gradient-to-position)}.bg-clip-text{-webkit-background-clip:text;background-clip:text}.p-1{padding:0.25rem}.p-3{padding:0.75rem}.p-4{padding:1rem}.p-5{padding:1.25rem}.p-3\.5{padding:0.875rem}.px-1\.5{padding-left:0.375rem;padding-right:0.375rem}.px-2{padding-left:0.5rem;padding-right:0.5rem}.px-2\.5{padding-left:0.625rem;padding-right:0.625rem}.px-3{padding-left:0.75rem;padding-right:0.75rem}.px-3\.5{padding-left:0.875rem;padding-right:0.875rem}.px-4{padding-left:1rem;padding-right:1rem}.py-0\.5{padding-top:0.125rem;padding-bottom:0.125rem}.py-1\.5{padding-top:0.375rem;padding-bottom:0.375rem}.py-2{padding-top:0.5rem;padding-bottom:0.5rem}.py-2\.5{padding-top:0.625rem;padding-bottom:0.625rem}.py-3{padding-top:0.75rem;padding-bottom:0.75rem}.py-3\.5{padding-top:0.875rem;padding-bottom:0.875rem}.py-4{padding-top:1rem;padding-bottom:1rem}.py-8{padding-top:2rem;padding-bottom:2rem}.pt-4{padding-top:1rem}.pt-2\.5{padding-top:0.625rem}.text-left{text-align:left}.text-center{text-align:center}.text-right{text-align:right}.text-3xl{font-size:1.875rem;line-height:2.25rem}.text-\[10px\]{font-size:10px}.text-\[11px\]{font-size:11px}.text-\[9px\]{font-size:9px}.text-base{font-size:1rem;line-height:1.5rem}.text-lg{font-size:1.125rem;line-height:1.75rem}.text-sm{font-size:0.875rem;line-height:1.25rem}.text-xs{font-size:0.75rem;line-height:1rem}.font-black{font-weight:900}.font-bold{font-weight:700}.font-extrabold{font-weight:800}.font-medium{font-weight:500}.font-normal{font-weight:400}.font-semibold{font-weight:600}.uppercase{text-transform:uppercase}.italic{font-style:italic}.leading-none{line-height:1}.leading-relaxed{line-height:1.625}.leading-tight{line-height:1.25}.tracking-tight{letter-spacing:-0.025em}.tracking-wide{letter-spacing:0.025em}.tracking-wider{letter-spacing:0.05em}.text-aurora-400{--tw-text-opacity:1;color:rgb(192 132 252 / var(--tw-text-opacity, 1))}.text-fuchsia-100{--tw-text-opacity:1;color:rgb(250 232 255 / var(--tw-text-opacity, 1))}.text-rose-300{--tw-text-opacity:1;color:rgb(253 164 175 / var(--tw-text-opacity, 1))}.text-slate-200{--tw-text-opacity:1;color:rgb(226 232 240 / var(--tw-text-opacity, 1))}.text-slate-300{--tw-text-opacity:1;color:rgb(203 213 225 / var(--tw-text-opacity, 1))}.text-slate-400{--tw-text-opacity:1;color:rgb(148 163 184 / var(--tw-text-opacity, 1))}.text-slate-500{--tw-text-opacity:1;color:rgb(100 116 139 / var(--tw-text-opacity, 1))}.text-transparent{color:transparent}.text-white{--tw-text-opacity:1;color:rgb(255 255 255 / var(--tw-text-opacity, 1))}.text-emerald-400{--tw-text-opacity:1;color:rgb(52 211 153 / var(--tw-text-opacity, 1))}.text-sky-400{--tw-text-opacity:1;color:rgb(56 189 248 / var(--tw-text-opacity, 1))}.placeholder-slate-500::placeholder{--tw-placeholder-opacity:1;color:rgb(100 116 139 / var(--tw-placeholder-opacity, 1))}.opacity-0{opacity:0}.opacity-80{opacity:0.8}.opacity-50{opacity:0.5}.opacity-100{opacity:1}.shadow-aurora{--tw-shadow:0 0 28px -4px rgba(168, 85, 247, 0.42);--tw-shadow-colored:0 0 28px -4px var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow)}.shadow-aurora-sm{--tw-shadow:0 0 14px -2px rgba(124, 58, 237, 0.45);--tw-shadow-colored:0 0 14px -2px var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow)}.blur-xl{--tw-blur:blur(24px);filter:var(--tw-blur) var(--tw-brightness) var(--tw-contrast) var(--tw-grayscale) var(--tw-hue-rotate) var(--tw-invert) var(--tw-saturate) var(--tw-sepia) var(--tw-drop-shadow)}.backdrop-blur-sm{--tw-backdrop-blur:blur(4px);-webkit-backdrop-filter:var(--tw-backdrop-blur) var(--tw-backdrop-brightness) var(--tw-backdrop-contrast) var(--tw-backdrop-grayscale) var(--tw-backdrop-hue-rotate) var(--tw-backdrop-invert) var(--tw-backdrop-opacity) var(--tw-backdrop-saturate) var(--tw-backdrop-sepia);backdrop-filter:var(--tw-backdrop-blur) var(--tw-backdrop-brightness) var(--tw-backdrop-contrast) var(--tw-backdrop-grayscale) var(--tw-backdrop-hue-rotate) var(--tw-backdrop-invert) var(--tw-backdrop-opacity) var(--tw-backdrop-saturate) var(--tw-backdrop-sepia)}.transition-all{transition-property:all;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms}.transition-colors{transition-property:color, background-color, border-color, fill, stroke, -webkit-text-decoration-color;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke, -webkit-text-decoration-color;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms}.transition-transform{transition-property:transform;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms}.duration-200{transition-duration:200ms}.focus-within\:border-aurora-500:focus-within{--tw-border-opacity:1;border-color:rgb(168 85 247 / var(--tw-border-opacity, 1))}.hover\:border-aurora-400:hover{--tw-border-opacity:1;border-color:rgb(192 132 252 / var(--tw-border-opacity, 1))}.hover\:border-aurora-500\/60:hover{border-color:rgb(168 85 247 / 0.6)}.hover\:border-slate-600:hover{--tw-border-opacity:1;border-color:rgb(71 85 105 / var(--tw-border-opacity, 1))}.hover\:bg-rose-500:hover{--tw-bg-opacity:1;background-color:rgb(244 63 94 / var(--tw-bg-opacity, 1))}.hover\:bg-rose-500\/25:hover{background-color:rgb(244 63 94 / 0.25)}.hover\:bg-slate-700:hover{--tw-bg-opacity:1;background-color:rgb(51 65 85 / var(--tw-bg-opacity, 1))}.hover\:bg-slate-800:hover{--tw-bg-opacity:1;background-color:rgb(30 41 59 / var(--tw-bg-opacity, 1))}.hover\:bg-slate-900:hover{--tw-bg-opacity:1;background-color:rgb(15 23 42 / var(--tw-bg-opacity, 1))}.hover\:bg-aurora-600\/50:hover{background-color:rgb(124 58 237 / 0.5)}.hover\:bg-rose-500\/20:hover{background-color:rgb(244 63 94 / 0.2)}.hover\:text-white:hover{--tw-text-opacity:1;color:rgb(255 255 255 / var(--tw-text-opacity, 1))}.hover\:text-rose-400:hover{--tw-text-opacity:1;color:rgb(251 113 133 / var(--tw-text-opacity, 1))}.focus\:border-aurora-500:focus{--tw-border-opacity:1;border-color:rgb(168 85 247 / var(--tw-border-opacity, 1))}.focus\:outline-none:focus{outline:2px solid transparent;outline-offset:2px}.active\:scale-95:active{--tw-scale-x:.95;--tw-scale-y:.95;transform:translate(var(--tw-translate-x), var(--tw-translate-y)) rotate(var(--tw-rotate)) skewX(var(--tw-skew-x)) skewY(var(--tw-skew-y)) scaleX(var(--tw-scale-x)) scaleY(var(--tw-scale-y))}.active\:scale-\[0\.98\]:active{--tw-scale-x:0.98;--tw-scale-y:0.98;transform:translate(var(--tw-translate-x), var(--tw-translate-y)) rotate(var(--tw-rotate)) skewX(var(--tw-skew-x)) skewY(var(--tw-skew-y)) scaleX(var(--tw-scale-x)) scaleY(var(--tw-scale-y))}@media (min-width: 640px){.sm\:text-sm{font-size:0.875rem;line-height:1.25rem}}</style></head>
+<body class="min-h-screen">
+  <div class="aurora-bg"></div>
+
+  <!-- CONTENEDOR PRINCIPAL -->
+  <div class="relative z-10 max-w-lg mx-auto px-4 pt-4">
+
+    <!-- HEADER / MARCA CON CORONA -->
+    <header class="flex items-center justify-between mb-4">
+      <div class="flex items-center gap-3">
+        <div class="w-11 h-11 rounded-2xl bg-gradient-to-br from-fuchsia-500 via-aurora-600 to-indigo-950 flex items-center justify-center shadow-aurora border border-aurora-400/40">
+          <!-- Corona SVG BLACK BEST -->
+          <svg class="w-6 h-6 text-fuchsia-100" viewBox="0 0 24 24" fill="currentColor">
+            <path d="M3 18h18v2H3v-2zm0-2l1.8-9.5L10 12l2-7 2 7 5.2-5.5L21 16H3z"></path>
+          </svg>
+        </div>
+        <div>
+          <div class="flex items-center gap-2">
+            <h1 class="text-lg font-black tracking-wider text-white leading-none">
+              BLACK <span class="text-transparent bg-clip-text bg-gradient-to-r from-fuchsia-300 via-aurora-400 to-indigo-300">BEST</span>
+            </h1>
+            <span id="pwa-status-badge" class="text-[9px] font-extrabold uppercase tracking-wider px-1.5 py-0.5 rounded bg-aurora-500/20 text-aurora-300 border border-aurora-400/30">PWA</span>
+          </div>
+          <p class="text-[11px] font-medium text-slate-400 tracking-wide mt-0.5">CONTADOR DE VENTAS</p>
+        </div>
+      </div>
+
+      <div class="flex items-center gap-2">
+        <button id="btn-install-pwa" type="button" onclick="triggerInstallPrompt()" class="hidden text-[11px] font-bold text-white bg-gradient-to-r from-aurora-600 to-fuchsia-600 px-3 py-1.5 rounded-full shadow-aurora-sm">
+          Instalar
+        </button>
+        <button id="btn-header-date" type="button" onclick="switchTab('pwa')" class="text-[11px] font-semibold text-aurora-300 bg-aurora-500/12 border border-aurora-500/30 px-3 py-1.5 rounded-full">30 dic</button>
+      </div>
+    </header>
+
+    <!-- DASHBOARD SUPERIOR -->
+    <section class="grid grid-cols-2 gap-3 mb-4">
+      <div class="glass-card rounded-2xl p-4 relative overflow-hidden">
+        <div class="absolute -right-5 -top-5 w-20 h-20 rounded-full bg-aurora-500/20 blur-xl"></div>
+        <p class="text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-1">Total Vendido</p>
+        <div class="flex items-baseline gap-1">
+          <span class="text-aurora-400 font-bold text-lg">$</span>
+          <span id="stat-total-mxn" class="text-3xl font-black tracking-tight text-white">3,400</span>
+        </div>
+        <p class="text-[10px] text-slate-400 mt-1 flex items-center gap-1">
+          <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 inline-block"></span>
+          MXN · <span id="stat-breakdown-pay">Ef: $2,550 · Tr: $850</span>
+        </p>
+      </div>
+
+      <div class="glass-card rounded-2xl p-4 relative overflow-hidden">
+        <div class="absolute -right-5 -top-5 w-20 h-20 rounded-full bg-indigo-500/20 blur-xl"></div>
+        <p class="text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-1">Total de Piezas</p>
+        <div class="flex items-baseline gap-1.5">
+          <span id="stat-total-pz" class="text-3xl font-black tracking-tight text-white">7</span>
+          <span class="text-sm font-bold text-aurora-400">pz</span>
+        </div>
+        <p class="text-[10px] text-slate-400 mt-1">
+          Stock restante: <span id="stat-stock-left" class="font-bold text-slate-200">33 pz</span>
+        </p>
+      </div>
+    </section>
+
+    <!-- NAVEGACIÓN DE PESTAÑAS -->
+    <nav class="grid grid-cols-3 gap-1 p-1 bg-midnight/90 border border-slate-800/80 rounded-2xl mb-5">
+      <button id="tab-ventas" type="button" onclick="switchTab('ventas')" class="py-2.5 px-2 rounded-xl text-xs sm:text-sm font-bold transition-all text-slate-400 hover:text-white">
+        Ventas
+      </button>
+      <button id="tab-inventario" type="button" onclick="switchTab('inventario')" class="py-2.5 px-2 rounded-xl text-xs sm:text-sm font-bold transition-all text-slate-400 hover:text-white">
+        Inventario
+      </button>
+      <button id="tab-pwa" type="button" onclick="switchTab('pwa')" class="py-2.5 px-2 rounded-xl text-xs sm:text-sm font-bold transition-all bg-gradient-to-r from-aurora-600 to-aurora-500 text-white shadow-aurora-sm">
+        App / Inicio
+      </button>
+    </nav>
+
+    <!-- ========================================== -->
+    <!-- VISTA 1: VENTAS                            -->
+    <!-- ========================================== -->
+    <main id="view-ventas" class="space-y-5 hidden">
+
+      <!-- VENTA RÁPIDA (1 TOQUE) -->
+      <section class="glass-card rounded-2xl p-4">
+        <div class="flex items-center justify-between mb-3">
+          <h2 class="text-xs font-extrabold uppercase tracking-wider text-aurora-400">Venta Rápida (1 Toque)</h2>
+          <span class="text-[10px] text-slate-400 font-medium">Usa método elegido</span>
+        </div>
+
+        <div class="grid grid-cols-2 gap-2.5">
+          <button type="button" onclick="registerQuickSale(1, 500, 'Vape 35K (Rápida)')" class="active:scale-95 transition-transform bg-midnight-light hover:bg-slate-800 border border-slate-700/80 hover:border-aurora-500/60 rounded-xl p-3 text-left group">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-bold text-slate-300">1x 35K</span>
+              <span class="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-aurora-500/15 text-aurora-400">+1 pz</span>
+            </div>
+            <div class="text-lg font-black text-white mt-0.5 group-hover:text-aurora-300">$500</div>
+          </button>
+
+          <button type="button" onclick="registerQuickSale(2, 850, 'Promo 2x 35K (Rápida)')" class="active:scale-95 transition-transform bg-midnight-light hover:bg-slate-800 border border-aurora-500/35 hover:border-aurora-400 rounded-xl p-3 text-left group">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-bold text-aurora-300">2x Promo 35K</span>
+              <span class="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-aurora-500/20 text-aurora-300">+2 pz</span>
+            </div>
+            <div class="text-lg font-black text-white mt-0.5 group-hover:text-aurora-300">$850</div>
+          </button>
+
+          <button type="button" onclick="registerQuickSale(1, 550, 'MTRX 50K (Rápida)')" class="active:scale-95 transition-transform bg-midnight-light hover:bg-slate-800 border border-slate-700/80 hover:border-aurora-500/60 rounded-xl p-3 text-left group">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-bold text-slate-300">1x 50K</span>
+              <span class="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-aurora-500/15 text-aurora-400">+1 pz</span>
+            </div>
+            <div class="text-lg font-black text-white mt-0.5 group-hover:text-aurora-300">$550</div>
+          </button>
+
+          <button type="button" onclick="registerQuickSale(2, 900, 'Promo 2x 50K (Rápida)')" class="active:scale-95 transition-transform bg-midnight-light hover:bg-slate-800 border border-aurora-500/35 hover:border-aurora-400 rounded-xl p-3 text-left group">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-bold text-aurora-300">2x Promo 50K</span>
+              <span class="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-aurora-500/20 text-aurora-300">+2 pz</span>
+            </div>
+            <div class="text-lg font-black text-white mt-0.5 group-hover:text-aurora-300">$900</div>
+          </button>
+        </div>
+      </section>
+
+      <!-- REGISTRAR VENTA POR MODELO -->
+      <section class="glass-card rounded-2xl p-4 space-y-4">
+        <h2 class="text-xs font-extrabold uppercase tracking-wider text-slate-300">Registrar por Modelo</h2>
+
+        <div id="models-grid" class="grid grid-cols-2 gap-2.5">
+          <button type="button" onclick="selectModel('tomoro')" class="text-left rounded-xl p-3 transition-all active:scale-95 bg-obsidian border border-slate-800 hover:border-slate-600">
+            <div class="flex items-start justify-between gap-1 mb-1">
+              <span class="text-xs font-extrabold leading-tight text-slate-200">TOMORO 35K</span>
+              <span class="text-[10px] font-bold px-1.5 py-0.5 rounded-md shrink-0 bg-slate-800 text-slate-300">6 pz</span>
+            </div>
+            <p class="text-[11px] font-semibold text-slate-400">
+              1x $500 <span class="opacity-50">|</span> 2x $850
+            </p>
+          </button>
+        
+          <button type="button" onclick="selectModel('nexa')" class="text-left rounded-xl p-3 transition-all active:scale-95 bg-obsidian border border-slate-800 hover:border-slate-600">
+            <div class="flex items-start justify-between gap-1 mb-1">
+              <span class="text-xs font-extrabold leading-tight text-slate-200">Nexa Pixel 35K</span>
+              <span class="text-[10px] font-bold px-1.5 py-0.5 rounded-md shrink-0 bg-slate-800 text-slate-300">9 pz</span>
+            </div>
+            <p class="text-[11px] font-semibold text-slate-400">
+              1x $500 <span class="opacity-50">|</span> 2x $850
+            </p>
+          </button>
+        
+          <button type="button" onclick="selectModel('fasta')" class="text-left rounded-xl p-3 transition-all active:scale-95 glass-card-active">
+            <div class="flex items-start justify-between gap-1 mb-1">
+              <span class="text-xs font-extrabold leading-tight text-white">FASTA BURRST 35K</span>
+              <span class="text-[10px] font-bold px-1.5 py-0.5 rounded-md shrink-0 bg-slate-800 text-slate-300">9 pz</span>
+            </div>
+            <p class="text-[11px] font-semibold text-aurora-300">
+              1x $500 <span class="opacity-50">|</span> 2x $850
+            </p>
+          </button>
+        
+          <button type="button" onclick="selectModel('mtrx')" class="text-left rounded-xl p-3 transition-all active:scale-95 bg-obsidian border border-slate-800 hover:border-slate-600">
+            <div class="flex items-start justify-between gap-1 mb-1">
+              <span class="text-xs font-extrabold leading-tight text-slate-200">MTRX 50K</span>
+              <span class="text-[10px] font-bold px-1.5 py-0.5 rounded-md shrink-0 bg-slate-800 text-slate-300">9 pz</span>
+            </div>
+            <p class="text-[11px] font-semibold text-slate-400">
+              1x $550 <span class="opacity-50">|</span> 2x $900
+            </p>
+          </button>
+        </div>
+
+        <div>
+          <label class="block text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-2">Cantidad de Piezas</label>
+          <div class="grid grid-cols-3 gap-2">
+            <button id="qty-btn-1" type="button" onclick="setQuantity(1)" class="py-2.5 rounded-xl text-sm font-bold border transition-all bg-aurora-600/25 border-aurora-500 text-white shadow-aurora-sm">1 pz</button>
+            <button id="qty-btn-2" type="button" onclick="setQuantity(2)" class="py-2.5 rounded-xl text-sm font-bold border transition-all bg-obsidian border-slate-800 text-slate-400 hover:border-slate-600">
+              2 pz <span class="text-[10px] font-normal opacity-80">(Promo)</span>
+            </button>
+            <div class="flex items-center bg-obsidian border border-slate-700/90 rounded-xl px-2 focus-within:border-aurora-500">
+              <span class="text-xs text-slate-500 font-semibold mr-1">#</span>
+              <input id="qty-custom" type="number" min="1" max="99" placeholder="Otra" oninput="setCustomQuantity(this.value)" class="w-full bg-transparent text-white font-bold text-sm py-2 focus:outline-none text-center">
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <label for="input-note" class="block text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-1.5">Sabor o Nota (opcional)</label>
+          <input id="input-note" type="text" placeholder="Ej. Blue Razz Ice, Watermelon, Cliente..." class="w-full bg-obsidian border border-slate-700/90 rounded-xl px-3.5 py-2.5 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-aurora-500 transition-colors">
+        </div>
+
+        <div>
+          <label class="block text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-2">Método de Pago</label>
+          <div class="grid grid-cols-2 gap-2">
+            <button id="pay-efectivo" type="button" onclick="setPaymentMethod('Efectivo')" class="py-2.5 rounded-xl text-sm font-bold border transition-all bg-aurora-600/25 border-aurora-500 text-white shadow-aurora-sm">
+              Efectivo
+            </button>
+            <button id="pay-transferencia" type="button" onclick="setPaymentMethod('Transferencia')" class="py-2.5 rounded-xl text-sm font-bold border transition-all bg-obsidian border-slate-800 text-slate-400 hover:border-slate-600">
+              Transferencia
+            </button>
+          </div>
+        </div>
+
+        <button id="btn-submit-sale" type="button" onclick="registerSelectedSale()" class="w-full active:scale-[0.98] transition-all py-4 rounded-2xl bg-gradient-to-r from-aurora-600 via-aurora-500 to-fuchsia-500 text-white font-black text-base shadow-aurora flex items-center justify-center gap-2">
+          <span>+ Registrar Venta</span>
+          <span id="submit-price-badge" class="bg-black/25 px-2.5 py-0.5 rounded-lg text-sm font-extrabold">$500</span>
+        </button>
+      </section>
+
+      <!-- HISTORIAL DE VENTAS -->
+      <section class="glass-card rounded-2xl p-4">
+        <div class="flex items-center justify-between mb-3">
+          <h2 class="text-xs font-extrabold uppercase tracking-wider text-slate-300">Historial de Ventas</h2>
+          <span id="sales-count-badge" class="text-[11px] font-bold text-slate-400 bg-obsidian px-2.5 py-0.5 rounded-full border border-slate-800">6 registros</span>
+        </div>
+        <div id="sales-log-list" class="space-y-2.5">
+        <div class="flex items-center justify-between gap-3 bg-obsidian/90 border border-slate-800/90 rounded-xl p-3 animate-fade-up">
+          <div class="min-w-0 flex-1">
+            <div class="flex items-center gap-2">
+              <span class="text-sm font-bold text-white truncate">FASTA BURRST 35K</span>
+              <span class="text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-aurora-500/20 text-aurora-300 shrink-0">1 pz</span>
+            </div>
+            <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-1 text-[11px] text-slate-400">
+              <span>10:46 a.m.</span>
+              <span>•</span>
+              <span class="text-emerald-400 font-semibold">Efectivo</span>
+              <span>•</span><span class="text-slate-300 italic truncate max-w-[140px]">"Blue Razz Ice"</span>
+            </div>
+          </div>
+          <div class="flex items-center gap-2.5 shrink-0">
+            <span class="text-base font-black text-white">$500</span>
+            <button type="button" onclick="deleteSale('1798656418588-m4nw')" title="Deshacer / Eliminar" class="w-8 h-8 rounded-lg bg-slate-800/90 hover:bg-rose-500/20 text-slate-400 hover:text-rose-400 flex items-center justify-center transition-colors">
+              ✕
+            </button>
+          </div>
+        </div>
+      
+        <div class="flex items-center justify-between gap-3 bg-obsidian/90 border border-slate-800/90 rounded-xl p-3 animate-fade-up">
+          <div class="min-w-0 flex-1">
+            <div class="flex items-center gap-2">
+              <span class="text-sm font-bold text-white truncate">Nexa Pixel 35K</span>
+              <span class="text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-aurora-500/20 text-aurora-300 shrink-0">1 pz</span>
+            </div>
+            <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-1 text-[11px] text-slate-400">
+              <span>10:46 a.m.</span>
+              <span>•</span>
+              <span class="text-emerald-400 font-semibold">Efectivo</span>
+              <span>•</span><span class="text-slate-300 italic truncate max-w-[140px]">"Sun Slush"</span>
+            </div>
+          </div>
+          <div class="flex items-center gap-2.5 shrink-0">
+            <span class="text-base font-black text-white">$500</span>
+            <button type="button" onclick="deleteSale('1798656404021-gco4')" title="Deshacer / Eliminar" class="w-8 h-8 rounded-lg bg-slate-800/90 hover:bg-rose-500/20 text-slate-400 hover:text-rose-400 flex items-center justify-center transition-colors">
+              ✕
+            </button>
+          </div>
+        </div>
+      
+        <div class="flex items-center justify-between gap-3 bg-obsidian/90 border border-slate-800/90 rounded-xl p-3 animate-fade-up">
+          <div class="min-w-0 flex-1">
+            <div class="flex items-center gap-2">
+              <span class="text-sm font-bold text-white truncate">MTRX 50K</span>
+              <span class="text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-aurora-500/20 text-aurora-300 shrink-0">1 pz</span>
+            </div>
+            <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-1 text-[11px] text-slate-400">
+              <span>10:46 a.m.</span>
+              <span>•</span>
+              <span class="text-emerald-400 font-semibold">Efectivo</span>
+              <span>•</span><span class="text-slate-300 italic truncate max-w-[140px]">"Blue Razz Ice"</span>
+            </div>
+          </div>
+          <div class="flex items-center gap-2.5 shrink-0">
+            <span class="text-base font-black text-white">$550</span>
+            <button type="button" onclick="deleteSale('1798656376171-9vmt')" title="Deshacer / Eliminar" class="w-8 h-8 rounded-lg bg-slate-800/90 hover:bg-rose-500/20 text-slate-400 hover:text-rose-400 flex items-center justify-center transition-colors">
+              ✕
+            </button>
+          </div>
+        </div>
+      
+        <div class="flex items-center justify-between gap-3 bg-obsidian/90 border border-slate-800/90 rounded-xl p-3 animate-fade-up">
+          <div class="min-w-0 flex-1">
+            <div class="flex items-center gap-2">
+              <span class="text-sm font-bold text-white truncate">TOMORO 35K</span>
+              <span class="text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-aurora-500/20 text-aurora-300 shrink-0">2 pz</span>
+            </div>
+            <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-1 text-[11px] text-slate-400">
+              <span>10:45 a.m.</span>
+              <span>•</span>
+              <span class="text-sky-400 font-semibold">Transferencia</span>
+              <span>•</span><span class="text-slate-300 italic truncate max-w-[140px]">"Meta Moon   -    Strawberry Banana"</span>
+            </div>
+          </div>
+          <div class="flex items-center gap-2.5 shrink-0">
+            <span class="text-base font-black text-white">$850</span>
+            <button type="button" onclick="deleteSale('1798656350226-23b8')" title="Deshacer / Eliminar" class="w-8 h-8 rounded-lg bg-slate-800/90 hover:bg-rose-500/20 text-slate-400 hover:text-rose-400 flex items-center justify-center transition-colors">
+              ✕
+            </button>
+          </div>
+        </div>
+      
+        <div class="flex items-center justify-between gap-3 bg-obsidian/90 border border-slate-800/90 rounded-xl p-3 animate-fade-up">
+          <div class="min-w-0 flex-1">
+            <div class="flex items-center gap-2">
+              <span class="text-sm font-bold text-white truncate">TOMORO 35K</span>
+              <span class="text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-aurora-500/20 text-aurora-300 shrink-0">1 pz</span>
+            </div>
+            <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-1 text-[11px] text-slate-400">
+              <span>10:45 a.m.</span>
+              <span>•</span>
+              <span class="text-emerald-400 font-semibold">Efectivo</span>
+              <span>•</span><span class="text-slate-300 italic truncate max-w-[140px]">"Sour apple ice"</span>
+            </div>
+          </div>
+          <div class="flex items-center gap-2.5 shrink-0">
+            <span class="text-base font-black text-white">$500</span>
+            <button type="button" onclick="deleteSale('1798656303936-96nk')" title="Deshacer / Eliminar" class="w-8 h-8 rounded-lg bg-slate-800/90 hover:bg-rose-500/20 text-slate-400 hover:text-rose-400 flex items-center justify-center transition-colors">
+              ✕
+            </button>
+          </div>
+        </div>
+      
+        <div class="flex items-center justify-between gap-3 bg-obsidian/90 border border-slate-800/90 rounded-xl p-3 animate-fade-up">
+          <div class="min-w-0 flex-1">
+            <div class="flex items-center gap-2">
+              <span class="text-sm font-bold text-white truncate">TOMORO 35K</span>
+              <span class="text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-aurora-500/20 text-aurora-300 shrink-0">1 pz</span>
+            </div>
+            <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-1 text-[11px] text-slate-400">
+              <span>10:43 a.m.</span>
+              <span>•</span>
+              <span class="text-emerald-400 font-semibold">Efectivo</span>
+              <span>•</span><span class="text-slate-300 italic truncate max-w-[140px]">"Sour apple ice"</span>
+            </div>
+          </div>
+          <div class="flex items-center gap-2.5 shrink-0">
+            <span class="text-base font-black text-white">$500</span>
+            <button type="button" onclick="deleteSale('1798656189002-car9')" title="Deshacer / Eliminar" class="w-8 h-8 rounded-lg bg-slate-800/90 hover:bg-rose-500/20 text-slate-400 hover:text-rose-400 flex items-center justify-center transition-colors">
+              ✕
+            </button>
+          </div>
+        </div>
+      </div>
+      </section>
+    </main>
+
+    <!-- ========================================== -->
+    <!-- VISTA 2: INVENTARIO                        -->
+    <!-- ========================================== -->
+    <main id="view-inventario" class="space-y-5 hidden">
+      <section class="glass-card rounded-2xl p-4">
+        <div class="flex items-center justify-between mb-3">
+          <h2 class="text-xs font-extrabold uppercase tracking-wider text-aurora-400">Stock y Desglose por Modelo</h2>
+          <span class="text-[10px] text-slate-400 font-medium">Editable en tiempo real</span>
+        </div>
+        <div id="inventory-list" class="space-y-3">
+          <div class="bg-obsidian/90 border border-slate-800 rounded-xl p-3.5">
+            <div class="flex items-start justify-between gap-2 mb-3">
+              <div>
+                <h3 class="text-sm font-black text-white">TOMORO 35K</h3>
+                <p class="text-[11px] text-slate-400 mt-0.5">1x $500 · 2x $850</p>
+              </div>
+              <div class="text-right">
+                <span class="text-xs font-extrabold text-aurora-400">$1,850</span>
+                <p class="text-[10px] text-slate-400">4 pz vendidas</p>
+              </div>
+            </div>
+            <div class="flex items-center justify-between pt-2.5 border-t border-slate-800/80">
+              <span class="text-xs font-semibold text-slate-300">Stock actual:</span>
+              <div class="flex items-center gap-2">
+                <button type="button" onclick="adjustStock('tomoro', -1)" class="w-8 h-8 rounded-lg bg-slate-800 hover:bg-slate-700 text-white font-bold">−</button>
+                <input type="number" min="0" value="6" onchange="setStockDirect('tomoro', this.value)" class="w-14 h-8 text-center rounded-lg bg-midnight border border-slate-700 text-white font-black text-sm focus:outline-none focus:border-aurora-500">
+                <button type="button" onclick="adjustStock('tomoro', 1)" class="w-8 h-8 rounded-lg bg-aurora-600/30 hover:bg-aurora-600/50 border border-aurora-500/40 text-aurora-200 font-bold">+</button>
+              </div>
+            </div>
+          </div>
+        
+          <div class="bg-obsidian/90 border border-slate-800 rounded-xl p-3.5">
+            <div class="flex items-start justify-between gap-2 mb-3">
+              <div>
+                <h3 class="text-sm font-black text-white">Nexa Pixel 35K</h3>
+                <p class="text-[11px] text-slate-400 mt-0.5">1x $500 · 2x $850</p>
+              </div>
+              <div class="text-right">
+                <span class="text-xs font-extrabold text-aurora-400">$500</span>
+                <p class="text-[10px] text-slate-400">1 pz vendidas</p>
+              </div>
+            </div>
+            <div class="flex items-center justify-between pt-2.5 border-t border-slate-800/80">
+              <span class="text-xs font-semibold text-slate-300">Stock actual:</span>
+              <div class="flex items-center gap-2">
+                <button type="button" onclick="adjustStock('nexa', -1)" class="w-8 h-8 rounded-lg bg-slate-800 hover:bg-slate-700 text-white font-bold">−</button>
+                <input type="number" min="0" value="9" onchange="setStockDirect('nexa', this.value)" class="w-14 h-8 text-center rounded-lg bg-midnight border border-slate-700 text-white font-black text-sm focus:outline-none focus:border-aurora-500">
+                <button type="button" onclick="adjustStock('nexa', 1)" class="w-8 h-8 rounded-lg bg-aurora-600/30 hover:bg-aurora-600/50 border border-aurora-500/40 text-aurora-200 font-bold">+</button>
+              </div>
+            </div>
+          </div>
+        
+          <div class="bg-obsidian/90 border border-slate-800 rounded-xl p-3.5">
+            <div class="flex items-start justify-between gap-2 mb-3">
+              <div>
+                <h3 class="text-sm font-black text-white">FASTA BURRST 35K</h3>
+                <p class="text-[11px] text-slate-400 mt-0.5">1x $500 · 2x $850</p>
+              </div>
+              <div class="text-right">
+                <span class="text-xs font-extrabold text-aurora-400">$500</span>
+                <p class="text-[10px] text-slate-400">1 pz vendidas</p>
+              </div>
+            </div>
+            <div class="flex items-center justify-between pt-2.5 border-t border-slate-800/80">
+              <span class="text-xs font-semibold text-slate-300">Stock actual:</span>
+              <div class="flex items-center gap-2">
+                <button type="button" onclick="adjustStock('fasta', -1)" class="w-8 h-8 rounded-lg bg-slate-800 hover:bg-slate-700 text-white font-bold">−</button>
+                <input type="number" min="0" value="9" onchange="setStockDirect('fasta', this.value)" class="w-14 h-8 text-center rounded-lg bg-midnight border border-slate-700 text-white font-black text-sm focus:outline-none focus:border-aurora-500">
+                <button type="button" onclick="adjustStock('fasta', 1)" class="w-8 h-8 rounded-lg bg-aurora-600/30 hover:bg-aurora-600/50 border border-aurora-500/40 text-aurora-200 font-bold">+</button>
+              </div>
+            </div>
+          </div>
+        
+          <div class="bg-obsidian/90 border border-slate-800 rounded-xl p-3.5">
+            <div class="flex items-start justify-between gap-2 mb-3">
+              <div>
+                <h3 class="text-sm font-black text-white">MTRX 50K</h3>
+                <p class="text-[11px] text-slate-400 mt-0.5">1x $550 · 2x $900</p>
+              </div>
+              <div class="text-right">
+                <span class="text-xs font-extrabold text-aurora-400">$550</span>
+                <p class="text-[10px] text-slate-400">1 pz vendidas</p>
+              </div>
+            </div>
+            <div class="flex items-center justify-between pt-2.5 border-t border-slate-800/80">
+              <span class="text-xs font-semibold text-slate-300">Stock actual:</span>
+              <div class="flex items-center gap-2">
+                <button type="button" onclick="adjustStock('mtrx', -1)" class="w-8 h-8 rounded-lg bg-slate-800 hover:bg-slate-700 text-white font-bold">−</button>
+                <input type="number" min="0" value="9" onchange="setStockDirect('mtrx', this.value)" class="w-14 h-8 text-center rounded-lg bg-midnight border border-slate-700 text-white font-black text-sm focus:outline-none focus:border-aurora-500">
+                <button type="button" onclick="adjustStock('mtrx', 1)" class="w-8 h-8 rounded-lg bg-aurora-600/30 hover:bg-aurora-600/50 border border-aurora-500/40 text-aurora-200 font-bold">+</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="glass-card rounded-2xl p-4 space-y-3">
+        <h2 class="text-xs font-extrabold uppercase tracking-wider text-slate-300">Cierre y Reinicio</h2>
+        <p class="text-xs text-slate-400 leading-relaxed">
+          Al reiniciar el día se borrará el historial de ventas y los contadores volverán a <strong class="text-white">$0 / 0 pz</strong>, conservando el stock actual.
+        </p>
+        <button type="button" onclick="openResetModal()" class="w-full active:scale-[0.98] transition-all py-3.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-rose-300 font-bold text-sm">
+          Reiniciar Día
+        </button>
+      </section>
+    </main>
+
+    <!-- ========================================== -->
+    <!-- VISTA 3: PWA / INSTALAR EN INICIO          -->
+    <!-- ========================================== -->
+    <main id="view-pwa" class="space-y-4">
+      <section class="glass-card rounded-2xl p-4 space-y-3">
+        <div class="flex items-center gap-3">
+          <img id="pwa-crown-preview" alt="Corona BLACK BEST" class="w-14 h-14 rounded-2xl border border-aurora-400/40 shadow-aurora-sm shrink-0" src="data:image/svg+xml;charset=utf-8,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%20512%20512%22%3E%0A%20%20%20%20%20%20%3Cdefs%3E%0A%20%20%20%20%20%20%20%20%3CradialGradient%20id%3D%22auroraCrown%22%20cx%3D%2250%25%22%20cy%3D%2228%25%22%20r%3D%2272%25%22%3E%0A%20%20%20%20%20%20%20%20%20%20%3Cstop%20offset%3D%220%25%22%20stop-color%3D%22%23e879f9%22%2F%3E%0A%20%20%20%20%20%20%20%20%20%20%3Cstop%20offset%3D%2242%25%22%20stop-color%3D%22%237c3aed%22%2F%3E%0A%20%20%20%20%20%20%20%20%20%20%3Cstop%20offset%3D%2282%25%22%20stop-color%3D%22%23111833%22%2F%3E%0A%20%20%20%20%20%20%20%20%20%20%3Cstop%20offset%3D%22100%25%22%20stop-color%3D%22%23090714%22%2F%3E%0A%20%20%20%20%20%20%20%20%3C%2FradialGradient%3E%0A%20%20%20%20%20%20%20%20%3ClinearGradient%20id%3D%22crownGold%22%20x1%3D%220%25%22%20y1%3D%220%25%22%20x2%3D%22100%25%22%20y2%3D%22100%25%22%3E%0A%20%20%20%20%20%20%20%20%20%20%3Cstop%20offset%3D%220%25%22%20stop-color%3D%22%23fef08a%22%2F%3E%0A%20%20%20%20%20%20%20%20%20%20%3Cstop%20offset%3D%2255%25%22%20stop-color%3D%22%23f5d0fe%22%2F%3E%0A%20%20%20%20%20%20%20%20%20%20%3Cstop%20offset%3D%22100%25%22%20stop-color%3D%22%23c084fc%22%2F%3E%0A%20%20%20%20%20%20%20%20%3C%2FlinearGradient%3E%0A%20%20%20%20%20%20%3C%2Fdefs%3E%0A%20%20%20%20%20%20%3Crect%20width%3D%22512%22%20height%3D%22512%22%20rx%3D%22116%22%20fill%3D%22url(%23auroraCrown)%22%2F%3E%0A%20%20%20%20%20%20%3Ccircle%20cx%3D%22256%22%20cy%3D%22144%22%20r%3D%2218%22%20fill%3D%22%23fef08a%22%2F%3E%0A%20%20%20%20%20%20%3Ccircle%20cx%3D%22122%22%20cy%3D%22196%22%20r%3D%2214%22%20fill%3D%22%23e879f9%22%2F%3E%0A%20%20%20%20%20%20%3Ccircle%20cx%3D%22390%22%20cy%3D%22196%22%20r%3D%2214%22%20fill%3D%22%23e879f9%22%2F%3E%0A%20%20%20%20%20%20%3Cpath%20d%3D%22M112%20346l24-132%2082%2074%2038-112%2038%20112%2082-74%2024%20132H112zm0%2030h288v34H112z%22%20fill%3D%22url(%23crownGold)%22%2F%3E%0A%20%20%20%20%3C%2Fsvg%3E">
+          <div>
+            <h2 class="text-sm font-black text-white">Instalar en Pantalla de Inicio</h2>
+            <p id="pwa-mode-text" class="text-xs text-aurora-300 font-medium mt-0.5">Modo navegador · Lista para anclar al inicio</p>
+          </div>
+        </div>
+
+        <button id="btn-install-pwa-card" type="button" onclick="triggerInstallPrompt()" class="hidden w-full py-3 rounded-xl bg-gradient-to-r from-aurora-600 to-fuchsia-600 text-white font-bold text-sm shadow-aurora-sm">
+          Instalar BLACK BEST ahora
+        </button>
+
+        <div class="grid grid-cols-1 gap-2 text-xs text-slate-300 bg-obsidian/90 border border-slate-800 rounded-xl p-3">
+          <div><strong class="text-white">1. Publicar en HTTPS:</strong> Sube este <code class="text-aurora-300">index.html</code> a GitHub Pages, Netlify o Vercel (requerido por Android/iOS para instalar).</div>
+          <div><strong class="text-white">2. Android (Chrome):</strong> Menú <strong>⋮</strong> → <em>Agregar a la pantalla principal</em> o <em>Instalar aplicación</em>.</div>
+          <div><strong class="text-white">3. iPhone (Safari):</strong> Botón <strong>Compartir</strong> → <em>Agregar a inicio</em>.</div>
+        </div>
+      </section>
+
+      <section class="glass-card rounded-2xl p-4 space-y-2.5">
+        <h2 class="text-xs font-extrabold uppercase tracking-wider text-aurora-400">Exportar PWA (Single-File)</h2>
+        <div class="grid grid-cols-2 gap-2">
+          <button type="button" onclick="downloadHtmlFile()" class="py-3 px-3 rounded-xl bg-midnight-light hover:bg-slate-800 border border-aurora-500/40 text-white font-bold text-xs">
+            Descargar index.html
+          </button>
+          <button type="button" onclick="copyHtmlCode()" class="py-3 px-3 rounded-xl bg-midnight-light hover:bg-slate-800 border border-slate-700 text-slate-200 font-bold text-xs">
+            Copiar HTML
+          </button>
+          <button type="button" onclick="downloadManifestJson()" class="py-3 px-3 rounded-xl bg-obsidian hover:bg-slate-900 border border-slate-700 text-aurora-300 font-bold text-xs">
+            Descargar manifest.json
+          </button>
+          <button type="button" onclick="copyManifestJson()" class="py-3 px-3 rounded-xl bg-obsidian hover:bg-slate-900 border border-slate-700 text-slate-300 font-bold text-xs">
+            Copiar manifest.json
+          </button>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- TOAST -->
+  <div id="toast" class="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 pointer-events-none transition-all duration-200 opacity-0 translate-y-2">
+    <div class="bg-midnight-light border border-aurora-500/50 text-white text-sm font-semibold px-4 py-2.5 rounded-full shadow-aurora flex items-center gap-2 whitespace-nowrap">
+      <span class="w-2 h-2 rounded-full bg-aurora-400"></span>
+      <span id="toast-text">+1 pz FASTA BURRST 35K · $500</span>
+    </div>
+  </div>
+
+  <!-- MODAL REINICIAR DÍA -->
+  <div id="reset-modal" class="fixed inset-0 z-50 hidden items-center justify-center bg-black/75 backdrop-blur-sm p-4">
+    <div class="glass-card rounded-2xl p-5 w-full max-w-sm animate-fade-up border border-rose-500/35">
+      <h3 class="text-lg font-black text-white">¿Reiniciar el día?</h3>
+      <p class="text-xs text-slate-400 mt-1.5 leading-relaxed">
+        Se eliminarán todas las ventas registradas hoy y los contadores volverán a $0. Tu stock restante se conservará intacto.
+      </p>
+      <div class="grid grid-cols-2 gap-2.5 mt-5">
+        <button type="button" onclick="closeResetModal()" class="py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-sm">
+          Cancelar
+        </button>
+        <button type="button" onclick="confirmResetDay()" class="py-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold text-sm">
+          Sí, reiniciar
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const STORAGE_KEY = 'black_best_sales_v1';
+
+    const DEFAULT_MODELS = [
+      { id: 'tomoro', name: 'TOMORO 35K', price1: 500, price2: 850, stock: 10 },
+      { id: 'nexa', name: 'Nexa Pixel 35K', price1: 500, price2: 850, stock: 10 },
+      { id: 'fasta', name: 'FASTA BURRST 35K', price1: 500, price2: 850, stock: 10 },
+      { id: 'mtrx', name: 'MTRX 50K', price1: 550, price2: 900, stock: 10 }
+    ];
+
+    let state = {
+      models: JSON.parse(JSON.stringify(DEFAULT_MODELS)),
+      sales: [],
+      selectedModelId: 'tomoro',
+      selectedQty: 1,
+      paymentMethod: 'Efectivo'
+    };
+
+    let deferredInstallPrompt = null;
+
+    function loadState() {
+      try {
+        const saved = localStorage.getItem(STORAGE_KEY);
+        if (saved) {
+          const parsed = JSON.parse(saved);
+          if (Array.isArray(parsed.models) && parsed.models.length === 4) {
+            state.models = parsed.models;
+          }
+          if (Array.isArray(parsed.sales)) {
+            state.sales = parsed.sales;
+          }
+        }
+      } catch (e) {
+        console.warn('Error cargando localStorage:', e);
+      }
+    }
+
+    function saveState() {
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify({
+          models: state.models,
+          sales: state.sales
+        }));
+      } catch (e) {
+        console.warn('Error guardando localStorage:', e);
+      }
+    }
+
+    function calculatePrice(model, qty) {
+      const q = Math.max(1, parseInt(qty, 10) || 1);
+      const pairs = Math.floor(q / 2);
+      const remainder = q % 2;
+      return (pairs * model.price2) + (remainder * model.price1);
+    }
+
+    function getSelectedModel() {
+      return state.models.find(m => m.id === state.selectedModelId) || state.models[0];
+    }
+
+    function formatMXN(num) {
+      return Number(num || 0).toLocaleString('es-MX');
+    }
+
+    function getCurrentTimeLabel() {
+      return new Date().toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit' });
+    }
+
+    function updateHeaderDate() {
+      const now = new Date();
+      const label = now.toLocaleDateString('es-MX', { day: 'numeric', month: 'short' });
+      document.getElementById('btn-header-date').textContent = label.charAt(0).toUpperCase() + label.slice(1);
+    }
+
+    let toastTimer = null;
+    function showToast(message) {
+      const toast = document.getElementById('toast');
+      document.getElementById('toast-text').textContent = message;
+      toast.classList.remove('opacity-0', 'translate-y-2');
+      toast.classList.add('opacity-100', 'translate-y-0');
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => {
+        toast.classList.remove('opacity-100', 'translate-y-0');
+        toast.classList.add('opacity-0', 'translate-y-2');
+      }, 2400);
+    }
+
+    function switchTab(tab) {
+      const views = {
+        ventas: document.getElementById('view-ventas'),
+        inventario: document.getElementById('view-inventario'),
+        pwa: document.getElementById('view-pwa')
+      };
+      const tabs = {
+        ventas: document.getElementById('tab-ventas'),
+        inventario: document.getElementById('tab-inventario'),
+        pwa: document.getElementById('tab-pwa')
+      };
+
+      const activeClasses = ['bg-gradient-to-r', 'from-aurora-600', 'to-aurora-500', 'text-white', 'shadow-aurora-sm'];
+      const inactiveClasses = ['text-slate-400', 'hover:text-white'];
+
+      Object.keys(views).forEach(key => {
+        const isCurrent = key === tab;
+        views[key].classList.toggle('hidden', !isCurrent);
+        tabs[key].classList.toggle('text-slate-400', !isCurrent);
+        tabs[key].classList.toggle('hover:text-white', !isCurrent);
+        activeClasses.forEach(cls => tabs[key].classList.toggle(cls, isCurrent));
+        inactiveClasses.forEach(cls => tabs[key].classList.toggle(cls, !isCurrent));
+      });
+
+      if (tab === 'inventario') renderInventory();
+    }
+
+    function selectModel(modelId) {
+      state.selectedModelId = modelId;
+      renderModelButtons();
+      updateSubmitButton();
+    }
+
+    function setQuantity(qty) {
+      state.selectedQty = qty;
+      document.getElementById('qty-custom').value = '';
+      renderQuantityButtons();
+      updateSubmitButton();
+    }
+
+    function setCustomQuantity(val) {
+      const parsed = parseInt(val, 10);
+      if (parsed && parsed > 0) {
+        state.selectedQty = parsed;
+        renderQuantityButtons();
+        updateSubmitButton();
+      }
+    }
+
+    function setPaymentMethod(method) {
+      state.paymentMethod = method;
+      renderPaymentButtons();
+    }
+
+    function registerSelectedSale() {
+      const model = getSelectedModel();
+      const qty = Math.max(1, parseInt(state.selectedQty, 10) || 1);
+      const amount = calculatePrice(model, qty);
+      const note = document.getElementById('input-note').value.trim();
+
+      state.sales.unshift({
+        id: Date.now() + '-' + Math.random().toString(36).slice(2, 6),
+        time: getCurrentTimeLabel(),
+        modelId: model.id,
+        modelName: model.name,
+        qty,
+        amount,
+        payment: state.paymentMethod,
+        note,
+        isQuick: false
+      });
+
+      model.stock = Math.max(0, model.stock - qty);
+      document.getElementById('input-note').value = '';
+      saveState();
+      renderAll();
+      showToast(`+${qty} pz ${model.name} · $${formatMXN(amount)}`);
+    }
+
+    function registerQuickSale(qty, amount, label) {
+      state.sales.unshift({
+        id: Date.now() + '-' + Math.random().toString(36).slice(2, 6),
+        time: getCurrentTimeLabel(),
+        modelId: null,
+        modelName: label,
+        qty,
+        amount,
+        payment: state.paymentMethod,
+        note: '',
+        isQuick: true
+      });
+      saveState();
+      renderAll();
+      showToast(`Venta rápida: +${qty} pz · $${formatMXN(amount)}`);
+    }
+
+    function deleteSale(saleId) {
+      const idx = state.sales.findIndex(s => s.id === saleId);
+      if (idx === -1) return;
+      const sale = state.sales[idx];
+      if (sale.modelId) {
+        const model = state.models.find(m => m.id === sale.modelId);
+        if (model) model.stock += sale.qty;
+      }
+      state.sales.splice(idx, 1);
+      saveState();
+      renderAll();
+      showToast('Venta eliminada · Stock restaurado');
+    }
+
+    function adjustStock(modelId, delta) {
+      const model = state.models.find(m => m.id === modelId);
+      if (!model) return;
+      model.stock = Math.max(0, model.stock + delta);
+      saveState();
+      renderAll();
+    }
+
+    function setStockDirect(modelId, val) {
+      const model = state.models.find(m => m.id === modelId);
+      if (!model) return;
+      const parsed = parseInt(val, 10);
+      model.stock = isNaN(parsed) ? 0 : Math.max(0, parsed);
+      saveState();
+      renderDashboard();
+      renderModelButtons();
+    }
+
+    function openResetModal() {
+      const modal = document.getElementById('reset-modal');
+      modal.classList.remove('hidden');
+      modal.classList.add('flex');
+    }
+
+    function closeResetModal() {
+      const modal = document.getElementById('reset-modal');
+      modal.classList.add('hidden');
+      modal.classList.remove('flex');
+    }
+
+    function confirmResetDay() {
+      state.sales = [];
+      saveState();
+      closeResetModal();
+      renderAll();
+      showToast('Día reiniciado · Contadores en $0');
+    }
+
+    function renderDashboard() {
+      let totalMXN = 0;
+      let totalPz = 0;
+      let totalEfectivo = 0;
+      let totalTransfer = 0;
+
+      state.sales.forEach(s => {
+        totalMXN += s.amount;
+        totalPz += s.qty;
+        if (s.payment === 'Transferencia') totalTransfer += s.amount;
+        else totalEfectivo += s.amount;
+      });
+
+      const totalStockLeft = state.models.reduce((acc, m) => acc + m.stock, 0);
+      document.getElementById('stat-total-mxn').textContent = formatMXN(totalMXN);
+      document.getElementById('stat-total-pz').textContent = totalPz;
+      document.getElementById('stat-stock-left').textContent = `${totalStockLeft} pz`;
+      document.getElementById('stat-breakdown-pay').textContent = `Ef: $${formatMXN(totalEfectivo)} · Tr: $${formatMXN(totalTransfer)}`;
+    }
+
+    function renderModelButtons() {
+      const container = document.getElementById('models-grid');
+      container.innerHTML = state.models.map(m => {
+        const isSelected = m.id === state.selectedModelId;
+        const lowStock = m.stock <= 2;
+        return `
+          <button type="button" onclick="selectModel('${m.id}')"
+            class="text-left rounded-xl p-3 transition-all active:scale-95 ${isSelected ? 'glass-card-active' : 'bg-obsidian border border-slate-800 hover:border-slate-600'}">
+            <div class="flex items-start justify-between gap-1 mb-1">
+              <span class="text-xs font-extrabold leading-tight ${isSelected ? 'text-white' : 'text-slate-200'}">${m.name}</span>
+              <span class="text-[10px] font-bold px-1.5 py-0.5 rounded-md shrink-0 ${lowStock ? 'bg-rose-500/20 text-rose-300' : 'bg-slate-800 text-slate-300'}">${m.stock} pz</span>
+            </div>
+            <p class="text-[11px] font-semibold ${isSelected ? 'text-aurora-300' : 'text-slate-400'}">
+              1x $${m.price1} <span class="opacity-50">|</span> 2x $${m.price2}
+            </p>
+          </button>
+        `;
+      }).join('');
+    }
+
+    function renderQuantityButtons() {
+      const customVal = document.getElementById('qty-custom').value;
+      const active = 'bg-aurora-600/25 border-aurora-500 text-white shadow-aurora-sm';
+      const inactive = 'bg-obsidian border-slate-800 text-slate-400 hover:border-slate-600';
+      document.getElementById('qty-btn-1').className = `py-2.5 rounded-xl text-sm font-bold border transition-all ${!customVal && state.selectedQty === 1 ? active : inactive}`;
+      document.getElementById('qty-btn-2').className = `py-2.5 rounded-xl text-sm font-bold border transition-all ${!customVal && state.selectedQty === 2 ? active : inactive}`;
+    }
+
+    function renderPaymentButtons() {
+      const active = 'bg-aurora-600/25 border-aurora-500 text-white shadow-aurora-sm';
+      const inactive = 'bg-obsidian border-slate-800 text-slate-400 hover:border-slate-600';
+      document.getElementById('pay-efectivo').className = `py-2.5 rounded-xl text-sm font-bold border transition-all ${state.paymentMethod === 'Efectivo' ? active : inactive}`;
+      document.getElementById('pay-transferencia').className = `py-2.5 rounded-xl text-sm font-bold border transition-all ${state.paymentMethod === 'Transferencia' ? active : inactive}`;
+    }
+
+    function updateSubmitButton() {
+      const price = calculatePrice(getSelectedModel(), state.selectedQty);
+      document.getElementById('submit-price-badge').textContent = `$${formatMXN(price)}`;
+    }
+
+    function renderSalesLog() {
+      const list = document.getElementById('sales-log-list');
+      document.getElementById('sales-count-badge').textContent = `${state.sales.length} ${state.sales.length === 1 ? 'registro' : 'registros'}`;
+
+      if (state.sales.length === 0) {
+        list.innerHTML = `
+          <div class="text-center py-8 px-4 border border-dashed border-slate-800 rounded-xl">
+            <p class="text-sm font-semibold text-slate-400">Aún no hay ventas hoy</p>
+            <p class="text-xs text-slate-500 mt-1">Usa un botón rápido o registra un modelo arriba.</p>
+          </div>
+        `;
+        return;
+      }
+
+      list.innerHTML = state.sales.map(s => `
+        <div class="flex items-center justify-between gap-3 bg-obsidian/90 border border-slate-800/90 rounded-xl p-3 animate-fade-up">
+          <div class="min-w-0 flex-1">
+            <div class="flex items-center gap-2">
+              <span class="text-sm font-bold text-white truncate">${s.modelName}</span>
+              <span class="text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-aurora-500/20 text-aurora-300 shrink-0">${s.qty} pz</span>
+            </div>
+            <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-1 text-[11px] text-slate-400">
+              <span>${s.time}</span>
+              <span>•</span>
+              <span class="${s.payment === 'Transferencia' ? 'text-sky-400' : 'text-emerald-400'} font-semibold">${s.payment}</span>
+              ${s.note ? `<span>•</span><span class="text-slate-300 italic truncate max-w-[140px]">"${s.note}"</span>` : ''}
+            </div>
+          </div>
+          <div class="flex items-center gap-2.5 shrink-0">
+            <span class="text-base font-black text-white">$${formatMXN(s.amount)}</span>
+            <button type="button" onclick="deleteSale('${s.id}')" title="Deshacer / Eliminar"
+              class="w-8 h-8 rounded-lg bg-slate-800/90 hover:bg-rose-500/20 text-slate-400 hover:text-rose-400 flex items-center justify-center transition-colors">
+              ✕
+            </button>
+          </div>
+        </div>
+      `).join('');
+    }
+
+    function renderInventory() {
+      const container = document.getElementById('inventory-list');
+      container.innerHTML = state.models.map(m => {
+        const soldForModel = state.sales.filter(s => s.modelId === m.id);
+        const pzSold = soldForModel.reduce((acc, s) => acc + s.qty, 0);
+        const mxnSold = soldForModel.reduce((acc, s) => acc + s.amount, 0);
+        const lowStock = m.stock <= 2;
+
+        return `
+          <div class="bg-obsidian/90 border border-slate-800 rounded-xl p-3.5">
+            <div class="flex items-start justify-between gap-2 mb-3">
+              <div>
+                <h3 class="text-sm font-black text-white">${m.name}</h3>
+                <p class="text-[11px] text-slate-400 mt-0.5">1x $${m.price1} · 2x $${m.price2}</p>
+              </div>
+              <div class="text-right">
+                <span class="text-xs font-extrabold text-aurora-400">$${formatMXN(mxnSold)}</span>
+                <p class="text-[10px] text-slate-400">${pzSold} pz vendidas</p>
+              </div>
+            </div>
+            <div class="flex items-center justify-between pt-2.5 border-t border-slate-800/80">
+              <span class="text-xs font-semibold ${lowStock ? 'text-rose-400' : 'text-slate-300'}">Stock actual:</span>
+              <div class="flex items-center gap-2">
+                <button type="button" onclick="adjustStock('${m.id}', -1)" class="w-8 h-8 rounded-lg bg-slate-800 hover:bg-slate-700 text-white font-bold">−</button>
+                <input type="number" min="0" value="${m.stock}" onchange="setStockDirect('${m.id}', this.value)"
+                  class="w-14 h-8 text-center rounded-lg bg-midnight border border-slate-700 text-white font-black text-sm focus:outline-none focus:border-aurora-500" />
+                <button type="button" onclick="adjustStock('${m.id}', 1)" class="w-8 h-8 rounded-lg bg-aurora-600/30 hover:bg-aurora-600/50 border border-aurora-500/40 text-aurora-200 font-bold">+</button>
+              </div>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    /* ============================================================
+       ACCIONES PWA: INSTALAR, DESCARGAR Y COPIAR
+       ============================================================ */
+    function initPwaUi() {
+      document.getElementById('pwa-crown-preview').src = CROWN_ICON_DATA_URL;
+      const isStandalone = window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
+      const badge = document.getElementById('pwa-status-badge');
+      const modeText = document.getElementById('pwa-mode-text');
+
+      if (isStandalone) {
+        badge.textContent = 'APP';
+        modeText.textContent = 'Instalada en pantalla de inicio (standalone)';
+      } else {
+        modeText.textContent = 'Modo navegador · Lista para anclar al inicio';
+      }
+    }
+
+    window.addEventListener('beforeinstallprompt', (e) => {
+      e.preventDefault();
+      deferredInstallPrompt = e;
+      document.getElementById('btn-install-pwa').classList.remove('hidden');
+      document.getElementById('btn-install-pwa-card').classList.remove('hidden');
+    });
+
+    async function triggerInstallPrompt() {
+      if (!deferredInstallPrompt) {
+        switchTab('pwa');
+        showToast('Usa el menú del navegador → Agregar a inicio');
+        return;
+      }
+      deferredInstallPrompt.prompt();
+      await deferredInstallPrompt.userChoice;
+      deferredInstallPrompt = null;
+      document.getElementById('btn-install-pwa').classList.add('hidden');
+      document.getElementById('btn-install-pwa-card').classList.add('hidden');
+    }
+
+    function downloadTextFile(filename, content, mimeType) {
+      const blob = new Blob([content], { type: mimeType });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    function copyTextFallback(text, successMsg) {
+      if (navigator.clipboard && window.isSecureContext) {
+        navigator.clipboard.writeText(text).then(() => showToast(successMsg)).catch(() => legacyCopy(text, successMsg));
+      } else {
+        legacyCopy(text, successMsg);
+      }
+    }
+
+    function legacyCopy(text, successMsg) {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        document.execCommand('copy');
+        showToast(successMsg);
+      } catch (e) {
+        showToast('No se pudo copiar');
+      }
+      ta.remove();
+    }
+
+    function getFullHtmlSource() {
+      return '<!DOCTYPE html>\n' + document.documentElement.outerHTML;
+    }
+
+    function downloadHtmlFile() {
+      downloadTextFile('index.html', getFullHtmlSource(), 'text/html;charset=utf-8');
+      showToast('index.html descargado');
+    }
+
+    function copyHtmlCode() {
+      copyTextFallback(getFullHtmlSource(), 'HTML copiado al portapapeles');
+    }
+
+    function downloadManifestJson() {
+      downloadTextFile('manifest.json', JSON.stringify(getManifestObject(), null, 2), 'application/manifest+json');
+      showToast('manifest.json descargado');
+    }
+
+    function copyManifestJson() {
+      copyTextFallback(JSON.stringify(getManifestObject(), null, 2), 'manifest.json copiado');
+    }
+
+    function renderAll() {
+      renderDashboard();
+      renderModelButtons();
+      renderQuantityButtons();
+      renderPaymentButtons();
+      updateSubmitButton();
+      renderSalesLog();
+      renderInventory();
+    }
+
+    window.onload = function () {
+      loadState();
+      updateHeaderDate();
+      initPwaUi();
+      renderAll();
+    };
+  </script>
+
+</body></html>
